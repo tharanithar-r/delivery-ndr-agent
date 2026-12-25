@@ -206,3 +206,93 @@ async def test_requests_carry_the_bearer_token():
     client = make_client(handler)
     await client.get_ndr("A1")
     assert seen == ["Bearer test-key"]
+
+
+@pytest.mark.anyio
+async def test_get_shipment_returns_state_and_timeline():
+    # FR-2.5 the shipment is the read-back source of truth
+    def handler(request):
+        assert request.url.path == "/v1/shipments/AWB1"
+        return httpx.Response(
+            200,
+            json={
+                "awb": "AWB1",
+                "status": "NDR",
+                "next_attempt": None,
+                "opted_out": False,
+                "timeline": [],
+            },
+        )
+
+    client = make_client(handler)
+    shipment = await client.get_shipment("AWB1")
+    assert shipment["status"] == "NDR"
+
+
+@pytest.mark.anyio
+async def test_get_shipment_raises_when_the_shipment_is_missing():
+    client = make_client(
+        lambda request: httpx.Response(
+            404, json={"error": {"code": "NOT_FOUND", "message": "No such shipment"}}
+        )
+    )
+    with pytest.raises(TmsError) as caught:
+        await client.get_shipment("NOPE")
+    assert caught.value.status == 404
+
+
+@pytest.mark.anyio
+async def test_pincode_rejects_a_malformed_pincode_without_a_request():
+    # D-3 the TMS answers 404 for a non-numeric pincode, so shape is checked locally
+    calls = []
+    client = make_client(lambda request: calls.append(request) or httpx.Response(200, json={}))
+
+    for bad in ("40002", "4000211", "abc", ""):
+        result = await client.get_pincode(bad)
+        assert result.valid is False
+        assert result.serviceable is False
+
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_pincode_reports_valid_but_not_serviceable():
+    # D-3 valid is format only; serviceable is the gate for an address write
+    client = make_client(
+        lambda request: httpx.Response(
+            200, json={"pincode": "000000", "valid": True, "serviceable": False}
+        )
+    )
+    result = await client.get_pincode("000000")
+    assert result.valid is True
+    assert result.serviceable is False
+
+
+@pytest.mark.anyio
+async def test_pincode_serviceable():
+    client = make_client(
+        lambda request: httpx.Response(
+            200, json={"pincode": "400021", "valid": True, "serviceable": True}
+        )
+    )
+    result = await client.get_pincode("400021")
+    assert result.serviceable is True
+
+
+@pytest.mark.anyio
+async def test_pincode_read_retries_a_500():
+    # the sandbox really does answer 500 Upstream timeout on pincode reads
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(
+                500, json={"error": {"code": "INTERNAL", "message": "Upstream timeout"}}
+            )
+        return httpx.Response(200, json={"pincode": "400013", "valid": True, "serviceable": True})
+
+    client = make_client(handler)
+    result = await client.get_pincode("400013")
+    assert result.serviceable is True
+    assert len(calls) == 2

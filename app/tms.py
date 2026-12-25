@@ -3,20 +3,39 @@
 FR-2.1 retries with exponential backoff and jitter
 FR-2.2 one rate limit bucket per API key, honouring Retry-After
 FR-2.3 paginated NDR listing and a single lookup by AWB
+FR-3.4 / D-3 shipment state and pincode serviceability
 """
 
 from __future__ import annotations
 
 import asyncio
 import random
+import re
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 TMS_BASE_URL = "https://d2fx6o52qv8n2b.cloudfront.net"
 RATE_PER_MIN = 30
+PINCODE_RE = re.compile(r"\d{6}")
+
+
+@dataclass(frozen=True)
+class PincodeResult:
+    """D-3 the pincode endpoint answers 200 even for an invalid pincode.
+
+    `valid` is format-validity only. `serviceable` is whether a courier
+    actually covers the pincode, and it is the gate for an address write:
+    the TMS answers valid=true, serviceable=false for a well-formed
+    pincode nobody delivers to.
+    """
+
+    pincode: str
+    valid: bool
+    serviceable: bool
 
 
 class TmsError(Exception):
@@ -169,6 +188,30 @@ class TmsClient:
         body = await self._get("/v1/ndr", {"awb": awb})
         data = body.get("data") or []
         return data[0] if data else None
+
+    async def get_shipment(self, awb: str) -> dict[str, Any]:
+        """FR-2.5 shipment state: status, next_attempt, opted_out, timeline.
+
+        Raises TmsError(404) when the TMS has no such shipment.
+        """
+        return await self._get(f"/v1/shipments/{awb}")
+
+    async def get_pincode(self, pincode: str) -> PincodeResult:
+        """FR-3.4 / D-3 serviceability.
+
+        Checked locally first: the TMS answers 404, not 200, for a pincode
+        that is not six digits, so a malformed one is rejected without a
+        request. The endpoint answers 200 for a well-formed pincode that is
+        invalid or unserviceable, so never trust the status code.
+        """
+        if not PINCODE_RE.fullmatch(pincode):
+            return PincodeResult(pincode, valid=False, serviceable=False)
+        body = await self._get(f"/v1/pincodes/{pincode}")
+        return PincodeResult(
+            pincode=str(body.get("pincode") or pincode),
+            valid=bool(body.get("valid")),
+            serviceable=bool(body.get("serviceable")),
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()
