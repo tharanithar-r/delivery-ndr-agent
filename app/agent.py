@@ -91,6 +91,9 @@ class Conversation:
     opted_out: bool = False
     outcome: str | None = None
     history: list[dict[str, str]] = field(default_factory=list)
+    # fields collected over several turns, e.g. an address whose pincode was
+    # rejected first and corrected next time round
+    draft: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -121,6 +124,9 @@ class Turn:
     refusal: Codes | None = None
     needs_human: bool = False
     status: str | None = None
+    # what the model read out of the message, kept so a failed run can be
+    # diagnosed afterwards without replaying it
+    decision: Decision | None = None
 
 
 def mint_token(awb: str, outcome: str, payload: dict[str, Any], *, nonce: str | None = None) -> str:
@@ -228,6 +234,7 @@ def route_decision(
         proposal, refusal = consume(conversation, now=now)
         if proposal is None:
             return Turn([_reply(decision, ASK_AGAIN)], refusal=refusal, status="open")
+        conversation.status = "resolved"
         return Turn(
             [_reply(decision, DONE)],
             write=(proposal.outcome, proposal.payload),
@@ -239,9 +246,17 @@ def route_decision(
         return Turn([_reply(decision, ASK_WHEN)], status="open")
 
     if intent == "reattempt":
-        if decision.day_offset is None or decision.slot not in SLOTS:
+        # The same accumulation applies: a customer may answer "which day?"
+        # and "which slot?" in two separate messages.
+        if decision.day_offset is not None:
+            conversation.draft["day_offset"] = decision.day_offset
+        if decision.slot in SLOTS:
+            conversation.draft["slot"] = decision.slot
+        day_offset = conversation.draft.get("day_offset")
+        slot = conversation.draft.get("slot")
+        if day_offset is None or slot not in SLOTS:
             return Turn([_reply(decision, ASK_WHEN)], status="open")
-        target = resolve_date(decision.day_offset, today)
+        target = resolve_date(day_offset, today)
         refusal = check_reattempt_date(target, today)
         if refusal is not None:
             alternative = suggest_valid_date(target, today)
@@ -250,17 +265,25 @@ def route_decision(
         propose(
             conversation,
             "reattempt",
-            {"date": target.isoformat(), "slot": decision.slot},
+            {"date": target.isoformat(), "slot": slot},
             now=now,
         )
+        conversation.draft = {}
         return Turn([_reply(decision, CONFIRM)], status="open")
 
     if intent == "address_update":
+        # The customer often answers in pieces: the address first, then a
+        # corrected pincode after we reject a truncated one. Keep what we
+        # have already been told instead of re-asking for the whole thing.
+        for key in ("line1", "landmark", "city", "pincode"):
+            value = getattr(decision, key)
+            if value:
+                conversation.draft[key] = value
         address = Address(
-            line1=decision.line1,
-            landmark=decision.landmark,
-            city=decision.city,
-            pincode=decision.pincode,
+            line1=conversation.draft.get("line1", ""),
+            landmark=conversation.draft.get("landmark", ""),
+            city=conversation.draft.get("city", ""),
+            pincode=conversation.draft.get("pincode", ""),
         )
         refusal = check_address(address)
         if refusal is None and pincode_result is not None:
@@ -278,6 +301,7 @@ def route_decision(
             },
             now=now,
         )
+        conversation.draft = {}
         return Turn([_reply(decision, CONFIRM)], status="open")
 
     if intent == "prepaid":

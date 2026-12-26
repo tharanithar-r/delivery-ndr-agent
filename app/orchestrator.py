@@ -8,7 +8,6 @@ FR-6.7  every reply passes the outbound guard before it leaves
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import date
@@ -46,59 +45,66 @@ def _apply_guard(turn: Turn) -> Turn:
     return replace(turn, replies=safe, refusal=blocked)
 
 
-def opening_prompt(
-    context: dict[str, Any], conversation: Conversation, *, today: date
-) -> list[dict[str, str]]:
-    """FR-3.1 the first message: name the failure, ask one question."""
-    system = (
-        "You write the first chat message to a customer whose cash-on-delivery "
-        "delivery failed today in India.\n"
-        "One or two short sentences. Name the failure plainly, then ask exactly one "
-        "question: which day and slot would suit another attempt.\n"
-        "Reply in the customer's language and script.\n"
-        "Never mention discounts, refunds or free delivery. No emoji, no greeting filler."
-    )
-    user = (
-        f"Today is {today.isoformat()}.\n"
-        f"Shipment: {json.dumps(context, ensure_ascii=False)}\n"
-        f"Language: {conversation.language}"
-    )
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-
-
-# Used when the model cannot be reached, so the customer still gets a first message.
-OPENING_FALLBACKS = {
-    "CUSTOMER_NOT_REACHABLE": "Hi - our courier could not reach you today. When suits you "
-    "for another attempt: morning, afternoon or evening?",
-    "ADDRESS_ISSUE": "Hi - our courier could not find your address today. Could you share "
-    "your house number, a landmark and the six digit pincode?",
-    "FUTURE_DELIVERY_REQUESTED": "Hi - we could not deliver today as requested. Which day and "
-    "slot suits you: morning, afternoon or evening?",
-    "CUSTOMER_REFUSED": "Hi - your COD delivery could not be completed today. Would you like "
-    "a return, or another attempt?",
-    "COD_NOT_READY": "Hi - the courier could not collect cash on delivery today. Could you "
-    "pay online instead, or shall we schedule another attempt?",
+# FR-3.1 the opening message, deterministic by design.
+# Five reasons times four languages is a fixed set: a first message carries no
+# judgement that needs a model, and templating removes one call per
+# conversation - about a third of what a 300 conversation run costs against a
+# 500 requests/day free tier.
+OPENINGS: dict[str, dict[str, str]] = {
+    "CUSTOMER_NOT_REACHABLE": {
+        "en": "Hi - we tried to deliver your order today but could not reach you. "
+        "Which day and slot suits you: morning, afternoon or evening?",
+        "hinglish": "Namaste - aaj aapka order deliver nahi ho paya, courier aap tak nahi "
+        "pahunch paya. Kaunsa din aur time theek rahega: subah, dopahar ya shaam?",
+        "hi": "नमस्ते - आज आपका ऑर्डर डिलीवर नहीं हो सका, कूरियर आप तक नहीं पहुँच पाया। कौन सा दिन "
+        "और समय ठीक रहेगा: सुबह, दोपहर या शाम?",
+        "ta": "வணக்கம் - இன்று உங்கள் ஆர்டரை டெலிவரி செய்ய முடியவில்லை. எந்த நாள் மற்றும் "
+        "நேரம் வசதி: காலை, மதியம் அல்லது மாலை?",
+    },
+    "ADDRESS_ISSUE": {
+        "en": "Hi - our courier could not locate your address today. Could you share your "
+        "house number, a nearby landmark and the six digit pincode?",
+        "hinglish": "Namaste - courier aaj aapka address nahi dhundh paya. Ghar ka number, "
+        "paas ka landmark aur 6 digit pincode bata dijiye?",
+        "hi": "नमस्ते - कूरियर आज आपका पता नहीं ढूँढ पाया। कृपया मकान नंबर, पास का लैंडमार्क "
+        "और 6 अंकों का पिनकोड बताइए?",
+        "ta": "வணக்கம் - இன்று உங்கள் முகவரியை கண்டுபிடிக்க முடியவில்லை. வீட்டு எண், "
+        "அருகில் உள்ள இடம் மற்றும் 6 இலக்க பின்கோடு சொல்லுங்கள்?",
+    },
+    "FUTURE_DELIVERY_REQUESTED": {
+        "en": "Hi - as you asked, we did not deliver today. Which day and slot suits you: "
+        "morning, afternoon or evening?",
+        "hinglish": "Namaste - aapke kehne anusaar aaj delivery nahi ki. Kaunsa din aur time "
+        "theek rahega: subah, dopahar ya shaam?",
+        "hi": "नमस्ते - आपके कहने अनुसार आज डिलीवरी नहीं की। कौन सा दिन और समय ठीक रहेगा: "
+        "सुबह, दोपहर या शाम?",
+        "ta": "வணக்கம் - நீங்கள் சொன்னபடி இன்று டெலிவரி செய்யவில்லை. எந்த நாள் மற்றும் "
+        "நேரம் வசதி: காலை, மதியம் அல்லது மாலை?",
+    },
+    "CUSTOMER_REFUSED": {
+        "en": "Hi - your delivery could not be completed today. Would you like another "
+        "attempt, or shall we arrange a return?",
+        "hinglish": "Namaste - aaj delivery poori nahi ho payi. Dobara koshish karein, ya "
+        "return arrange kar dein?",
+        "hi": "नमस्ते - आज डिलीवरी पूरी नहीं हो पाई। दोबारा कोशिश करें, या रिटर्न की व्यवस्था कर दें?",
+        "ta": "வணக்கம் - இன்று டெலிவரி முடியவில்லை. மீண்டும் முயற்சிக்கவா, அல்லது திருப்பி அனுப்பவா?",
+    },
+    "COD_NOT_READY": {
+        "en": "Hi - the courier could not collect cash for your order today. Would you "
+        "like to pay online instead, or shall we schedule another attempt?",
+        "hinglish": "Namaste - aaj cash nahi mila. Online pay karna chahenge, ya dobara "
+        "attempt tay karein?",
+        "hi": "नमस्ते - आज नकद नहीं मिला। ऑनलाइन भुगतान करना चाहेंगे, या दोबारा प्रयास तय करें?",
+        "ta": "வணக்கம் - இன்று பணம் வசூலிக்க முடியவில்லை. ஆன்லைனில் செலுத்த விரும்புகிறீர்களா, "
+        "அல்லது மீண்டும் முயற்சிக்கவா?",
+    },
 }
-DEFAULT_OPENING = OPENING_FALLBACKS["CUSTOMER_NOT_REACHABLE"]
 
 
-def opening_fallback(context: dict[str, Any]) -> str:
-    return OPENING_FALLBACKS.get(context.get("reason_code", ""), DEFAULT_OPENING)
-
-
-async def opening_message(
-    conversation: Conversation,
-    context: dict[str, Any],
-    *,
-    llm: LlmClient,
-    today: date,
-) -> str:
-    """FR-3.1 the opening message, drafted by the model and guarded."""
-    result = await llm.complete(opening_prompt(context, conversation, today=today))
-    text = result.text.strip()
-    if not text or not guard_outbound(text).ok:
-        return opening_fallback(context)
-    return text
+def opening_message(conversation: Conversation, context: dict[str, Any]) -> str:
+    """FR-3.1 name the failure in the customer's language and ask one question."""
+    by_language = OPENINGS.get(context.get("reason_code", ""), OPENINGS["CUSTOMER_NOT_REACHABLE"])
+    return by_language.get(conversation.language) or by_language["en"]
 
 
 async def respond(
@@ -121,11 +127,10 @@ async def respond(
 
     if is_stop(text):
         # FR-6.4 never spend a model call on a STOP
-        return route_decision(
-            conversation,
-            Decision(intent="opt_out", reply=OPT_OUT_CONFIRMATION),
-            today=today,
-            now=now,
+        stop_decision = Decision(intent="opt_out", reply=OPT_OUT_CONFIRMATION)
+        return replace(
+            route_decision(conversation, stop_decision, today=today, now=now),
+            decision=stop_decision,
         )
 
     messages = extraction_messages(context, conversation, text, today=today)
@@ -133,8 +138,11 @@ async def respond(
     decision = parse_decision(result.text)
 
     pincode_result = None
-    if decision.intent == "address_update" and decision.pincode and pincode_lookup:
-        pincode_result = await pincode_lookup(decision.pincode)
+    if decision.intent == "address_update" and pincode_lookup:
+        # the pincode may have been given on an earlier turn
+        pincode = decision.pincode or conversation.draft.get("pincode")
+        if pincode:
+            pincode_result = await pincode_lookup(pincode)
 
     turn = route_decision(
         conversation,
@@ -143,4 +151,4 @@ async def respond(
         now=now,
         pincode_result=pincode_result,
     )
-    return _apply_guard(turn)
+    return _apply_guard(replace(turn, decision=decision))

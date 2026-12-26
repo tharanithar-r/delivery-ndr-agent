@@ -127,3 +127,81 @@ def test_from_env_refuses_to_start_half_configured(monkeypatch):
 
     with pytest.raises(ValueError):
         LlmClient.from_env()
+
+
+@pytest.mark.anyio
+async def test_an_exhausted_daily_quota_is_not_retried():
+    # a 429 that says "retry in 18h" is not something a backoff can fix
+    calls = []
+    body = [
+        {
+            "error": {
+                "code": 429,
+                "message": "You exceeded your current quota",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [{"retryDelay": "18h52m1.247624257s"}],
+            }
+        }
+    ]
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(429, json=body)
+
+    with pytest.raises(LlmError) as caught:
+        await make_llm(handler).complete([{"role": "user", "content": "hi"}])
+
+    assert caught.value.status == 429
+    assert len(calls) == 1, "a daily quota must fail fast, not burn five backoffs"
+
+
+@pytest.mark.anyio
+async def test_a_short_429_is_still_retried():
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "1"}, json={})
+        return httpx.Response(200, json=completion())
+
+    result = await make_llm(handler).complete([{"role": "user", "content": "hi"}])
+
+    assert result.text == "hello"
+    assert len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_extra_body_is_merged_into_the_request():
+    # deepseek-flash thinks by default; {"thinking": {"type": "disabled"}} turns it off
+    captured = {}
+
+    def handler(request):
+        captured.update(json.loads(request.content))
+        return httpx.Response(200, json=completion())
+
+    llm = make_llm(handler, extra_body={"thinking": {"type": "disabled"}})
+    await llm.complete([{"role": "user", "content": "hi"}])
+
+    assert captured["thinking"] == {"type": "disabled"}
+
+
+def test_from_env_reads_extra_body(monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("LLM_EXTRA_BODY", '{"thinking": {"type": "disabled"}}')
+
+    llm = LlmClient.from_env()
+
+    assert llm.extra_body == {"thinking": {"type": "disabled"}}
+
+
+def test_from_env_rejects_an_extra_body_that_is_not_an_object(monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("LLM_EXTRA_BODY", "[1, 2, 3]")
+
+    with pytest.raises(ValueError):
+        LlmClient.from_env()

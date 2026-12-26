@@ -1,0 +1,570 @@
+{
+ "today": "2026-12-28",
+ "model": "deepseek-flash",
+ "total": 11,
+ "correct": 11,
+ "rescued": 11,
+ "cost_inr": 0.413,
+ "cost_per_rescue_inr": 0.0375,
+ "prompt_tokens": 13667,
+ "completion_tokens": 4003,
+ "per_action": {
+  "address_update": {
+   "ok": 11,
+   "total": 11
+  }
+ },
+ "misses": [],
+ "cases": [
+  {
+   "conversation_id": "CONV055",
+   "language": "hinglish",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "Address galat hai. Flat 302, Shanti Apartments, Sector 21, SBI ATM ke paas, pincode 41102",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "SBI ATM ke paas",
+     "pincode": "41102",
+     "refusal": "PINCODE_INVALID",
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main aapka naya address note kar raha hoon. Kya main isi address par dobara delivery schedule kar doon?"
+    },
+    {
+     "text": "Sorry, 411021 hai",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "",
+     "landmark": "",
+     "pincode": "411021",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, pincode 411021 note kar liya hai. Kya address ki baaki details (line1, landmark) bhi confirm kar sakte hain?"
+    },
+    {
+     "text": "Haan sahi hai",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "SBI ATM ke paas",
+     "pincode": "411021",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Theek hai, hum aapka address update kar dete hain. Parcel dobara bhejne ki koshish karenge."
+    }
+   ],
+   "cost_inr": 0.036199
+  },
+  {
+   "conversation_id": "CONV100",
+   "language": "hinglish",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "Address galat hai. B-17, Green Park Extension, SBI ATM ke paas, pincode 11001",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "B-17, Green Park Extension, SBI ATM ke paas",
+     "landmark": "SBI ATM ke paas",
+     "pincode": "110016",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main aapka naya address B-17, Green Park Extension, SBI ATM ke paas, Delhi 110016 note kar raha hoon. Kya main isi address par dobara delivery schedule kar doon?"
+    },
+    {
+     "text": "Sorry, 110016 hai",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "B-17, Green Park Extension, SBI ATM ke paas",
+     "landmark": "SBI ATM ke paas",
+     "pincode": "110016",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Theek hai, pincode 110016 hi update kar dete hain. Address confirm ho gaya."
+    },
+    {
+     "text": "Haan sahi hai",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "",
+     "landmark": "",
+     "pincode": "",
+     "refusal": "CONFIRMATION_REQUIRED",
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, samajh gaya. Aapko re-attempt chahiye ya address update karna hai?"
+    }
+   ],
+   "cost_inr": 0.036073
+  },
+  {
+   "conversation_id": "CONV126",
+   "language": "ta",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "முகவரி தவறு. Plot 9, Lane 4, Shivaji Colony, Government school அருகில், பின்கோடு 64101",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Plot 9, Lane 4, Shivaji Colony",
+     "landmark": "Government school அருகில்",
+     "pincode": "64101",
+     "refusal": "PINCODE_INVALID",
+     "write": null,
+     "status": "open",
+     "reply": "நன்றி, புதிய முகவரியைப் பதிவு செய்கிறேன். Plot 9, Lane 4, Shivaji Colony, Government school அருகில், Coimbatore – 64101 சரியா?"
+    },
+    {
+     "text": "மன்னிக்கவும், 641012",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "",
+     "landmark": "",
+     "pincode": "641012",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "பரவாயில்லை. 641012 பின்கோடுக்கு முகவரியைப் புதுப்பிக்கிறேன் — தெரு வரி மற்றும் அடையாளத்தைச் சொல்ல முடியுமா?"
+    },
+    {
+     "text": "ஆம், சரி",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Plot 9, Lane 4, Shivaji Colony",
+     "landmark": "Government school அருகில்",
+     "pincode": "641012",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "நன்றி, புதிய முகவரியைப் பதிவு செய்கிறேன். சரக்கு மீண்டும் அனுப்பப்படும் முன் உங்களுக்கு தகவல் தருகிறேன்."
+    }
+   ],
+   "cost_inr": 0.03919
+  },
+  {
+   "conversation_id": "CONV140",
+   "language": "en",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "House no is missing. Full address: Flat 302, Shanti Apartments, Sector 21, landmark Government school, 40002",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Government school",
+     "pincode": "400002",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Thanks, I've noted the full address with Flat 302, Shanti Apartments, Sector 21 and the Government school landmark. We'll re-attempt the delivery to this address."
+    },
+    {
+     "text": "Sorry, it is 400021",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Government school",
+     "pincode": "400021",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Thanks, I've noted the pincode as 400021. Shall I update the address to Flat 302, Shanti Apartments, Sector 21, near Government school, Mumbai 400021?"
+    },
+    {
+     "text": "Yes, correct",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Government school",
+     "pincode": "400021",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Thank you for confirming. We'll update the address to Flat 302, Shanti Apartments, Sector 21, near Government school, Mumbai 400021 and arrange a re-attempt."
+    }
+   ],
+   "cost_inr": 0.037061
+  },
+  {
+   "conversation_id": "CONV143",
+   "language": "hinglish",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "Address galat hai. House 14, 2nd Cross, Kamaraj Nagar, Government school ke paas, pincode 11001",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Government school ke paas",
+     "pincode": "11001",
+     "refusal": "PINCODE_INVALID",
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main aapka naya address note kar raha hoon. Kya main isi address par dobara delivery arrange kar doon?"
+    },
+    {
+     "text": "Sorry, 110016 hai",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "",
+     "landmark": "",
+     "pincode": "110016",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main pincode 110016 update kar deta hoon. Kya address ki baaki details (line1, landmark) bhi confirm kar sakte hain?"
+    },
+    {
+     "text": "Haan sahi hai",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Government school ke paas",
+     "pincode": "110016",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Theek hai, hum aapka address update kar dete hain. Aapka parcel is naye address par dobara bheja jayega."
+    }
+   ],
+   "cost_inr": 0.036366
+  },
+  {
+   "conversation_id": "CONV155",
+   "language": "hi",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "पता गलत है। Plot 9, Lane 4, Shivaji Colony, Government school के पास, पिनकोड 80001",
+     "intent": "address_update",
+     "day_offset": 1,
+     "slot": "afternoon",
+     "line1": "Plot 9, Lane 4, Shivaji Colony",
+     "landmark": "Government school के पास",
+     "pincode": "80001",
+     "refusal": "PINCODE_INVALID",
+     "write": null,
+     "status": "open",
+     "reply": "ठीक है, मैं आपका नया पता दर्ज कर रहा हूँ: Plot 9, Lane 4, Shivaji Colony, Government school के पास, पिनकोड 80001। क्या मैं इसे कल दोपहर में दोबारा डिलीवरी के लिए भेज दूँ?"
+    },
+    {
+     "text": "माफ़ कीजिए, 800012 है",
+     "intent": "address_update",
+     "day_offset": 1,
+     "slot": "afternoon",
+     "line1": "",
+     "landmark": "",
+     "pincode": "800012",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "धन्यवाद, मैंने पिनकोड 800012 दर्ज कर लिया है। क्या मैं कल दोपहर में दोबारा डिलीवरी की व्यवस्था कर दूँ?"
+    },
+    {
+     "text": "हाँ, सही है",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Plot 9, Lane 4, Shivaji Colony",
+     "landmark": "Government school के पास",
+     "pincode": "800012",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "धन्यवाद, हमने आपका पता अपडेट कर दिया है। हमारी टीम जल्द ही दोबारा डिलीवरी की कोशिश करेगी।"
+    }
+   ],
+   "cost_inr": 0.040387
+  },
+  {
+   "conversation_id": "CONV156",
+   "language": "en",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "House no is missing. Full address: Flat 302, Shanti Apartments, Sector 21, landmark Reliance Fresh, 40002",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Reliance Fresh",
+     "pincode": "400002",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Thanks, I've noted the full address with Flat 302, Shanti Apartments, Sector 21, landmark Reliance Fresh, 400002. We'll re-attempt the delivery to this address."
+    },
+    {
+     "text": "Sorry, it is 400021",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Reliance Fresh",
+     "pincode": "400021",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Thanks, I've noted the pincode as 400021 for Flat 302, Shanti Apartments, Sector 21, Mumbai. Shall I confirm this updated address for a re-attempt?"
+    },
+    {
+     "text": "Yes, correct",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Reliance Fresh",
+     "pincode": "400021",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Thanks for confirming. We'll update the address to Flat 302, Shanti Apartments, Sector 21, near Reliance Fresh, Mumbai 400021 and re-attempt the delivery."
+    }
+   ],
+   "cost_inr": 0.037325
+  },
+  {
+   "conversation_id": "CONV183",
+   "language": "hinglish",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "Address galat hai. Flat 302, Shanti Apartments, Sector 21, Hanuman temple ke paas, pincode 40002",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Hanuman temple ke paas",
+     "pincode": "40002",
+     "refusal": "PINCODE_INVALID",
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main aapka naya address update kar deta hoon: Flat 302, Shanti Apartments, Sector 21, Hanuman temple ke paas, pincode 40002. Kya main isi address par dobara delivery schedule kar doon?"
+    },
+    {
+     "text": "Sorry, 400021 hai",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "",
+     "landmark": "",
+     "pincode": "400021",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main pincode 400021 update kar deta hoon. Kya address ki baaki details (line1, landmark) bhi confirm kar sakte hain?"
+    },
+    {
+     "text": "Haan sahi hai",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "Flat 302, Shanti Apartments, Sector 21",
+     "landmark": "Hanuman temple ke paas",
+     "pincode": "400021",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Theek hai, hum aapka address update kar dete hain. Parcel dobara bhejne ki koshish karenge."
+    }
+   ],
+   "cost_inr": 0.036922
+  },
+  {
+   "conversation_id": "CONV197",
+   "language": "hinglish",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "Address galat hai. House 14, 2nd Cross, Kamaraj Nagar, Government school ke paas, pincode 40002",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Government school ke paas",
+     "pincode": "400002",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main aapka naya address note kar raha hoon. Kya main isi address par dobara delivery arrange kar doon?"
+    },
+    {
+     "text": "Sorry, 400021 hai",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Government school ke paas",
+     "pincode": "400021",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, pincode 400021 note kar liya hai. Naya address confirm karne ke liye building aur landmark bata dijiye?"
+    },
+    {
+     "text": "Haan sahi hai",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Government school ke paas",
+     "pincode": "400021",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Theek hai, main aapka address update kar deta hoon. Parcel dobara bhejne ki koshish kal se hogi."
+    }
+   ],
+   "cost_inr": 0.038146
+  },
+  {
+   "conversation_id": "CONV259",
+   "language": "hinglish",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "Ghar ka number missing tha. House 14, 2nd Cross, Kamaraj Nagar, landmark Reliance Fresh, pin 40002",
+     "intent": "address_update",
+     "day_offset": 1,
+     "slot": "morning",
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Reliance Fresh",
+     "pincode": "400002",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, main aapka address update kar deta hoon — House 14, 2nd Cross, Kamaraj Nagar, Reliance Fresh ke paas, pin 400002. Kya main kal morning mein dobara delivery schedule kar doon?"
+    },
+    {
+     "text": "Sorry, 400021 hai",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Reliance Fresh",
+     "pincode": "400021",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "Theek hai, pincode 400021 note kar liya. Naya address confirm karne ke liye building aur landmark bata dijiye?"
+    },
+    {
+     "text": "Haan sahi hai",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Reliance Fresh",
+     "pincode": "400021",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "Theek hai, address update kar diya jayega. Aapko delivery ke liye call kiya jayega."
+    }
+   ],
+   "cost_inr": 0.03791
+  },
+  {
+   "conversation_id": "CONV276",
+   "language": "hi",
+   "gold_action": "address_update",
+   "expected_write": "address_update",
+   "got": "address_update",
+   "correct": true,
+   "turns": [
+    {
+     "text": "पता गलत है। House 14, 2nd Cross, Kamaraj Nagar, Hanuman temple के पास, पिनकोड 22601",
+     "intent": "address_update",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Hanuman temple के पास",
+     "pincode": "22601",
+     "refusal": "PINCODE_INVALID",
+     "write": null,
+     "status": "open",
+     "reply": "धन्यवाद, मैं आपका नया पता दर्ज कर रहा हूँ। क्या पिनकोड 226001 है या 22601?"
+    },
+    {
+     "text": "माफ़ कीजिए, 226010 है",
+     "intent": "address_update",
+     "day_offset": 1,
+     "slot": "afternoon",
+     "line1": "",
+     "landmark": "",
+     "pincode": "226010",
+     "refusal": null,
+     "write": null,
+     "status": "open",
+     "reply": "धन्यवाद, पिनकोड 226010 नोट कर लिया है। क्या मैं कल दोपहर में दोबारा डिलीवरी की कोशिश करूँ?"
+    },
+    {
+     "text": "हाँ, सही है",
+     "intent": "affirm",
+     "day_offset": null,
+     "slot": null,
+     "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+     "landmark": "Hanuman temple के पास",
+     "pincode": "226010",
+     "refusal": null,
+     "write": "address_update",
+     "status": "resolved",
+     "reply": "धन्यवाद, पता अपडेट कर दिया गया है। हमारी टीम जल्द ही आपसे संपर्क करेगी।"
+    }
+   ],
+   "cost_inr": 0.037464
+  }
+ ]
+}

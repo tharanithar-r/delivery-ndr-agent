@@ -7,6 +7,7 @@ NFR-7   conversations and timelines survive a restart
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -41,7 +42,13 @@ CREATE TABLE IF NOT EXISTS conversation (
     outcome_payload  TEXT,
     reminder_sent_at TEXT,
     needs_human      INTEGER NOT NULL DEFAULT 0,
+    human_takeover   INTEGER NOT NULL DEFAULT 0,
     opted_out        INTEGER NOT NULL DEFAULT 0,
+    reminder_sent    INTEGER NOT NULL DEFAULT 0,
+    api_key          TEXT,
+    context          TEXT,
+    proposal         TEXT,
+    draft            TEXT,
     opened_at        TEXT NOT NULL,
     resolved_at      TEXT
 );
@@ -126,7 +133,23 @@ class Store:
         self._lock = threading.Lock()
         with self._lock:
             self._db.executescript(SCHEMA)
+            self._migrate()
             self._db.commit()
+
+    def _migrate(self) -> None:
+        """Add columns that a database created by an earlier phase lacks."""
+        wanted = {
+            "human_takeover": "INTEGER NOT NULL DEFAULT 0",
+            "reminder_sent": "INTEGER NOT NULL DEFAULT 0",
+            "api_key": "TEXT",
+            "context": "TEXT",
+            "proposal": "TEXT",
+            "draft": "TEXT",
+        }
+        present = {row["name"] for row in self._db.execute("PRAGMA table_info(conversation)")}
+        for column, ddl in wanted.items():
+            if column not in present:
+                self._db.execute(f"ALTER TABLE conversation ADD COLUMN {column} {ddl}")
 
     def record_ndr(self, row: dict[str, Any]) -> bool:
         """FR-2.7 store an NDR once. Returns True when it is new."""
@@ -190,6 +213,153 @@ class Store:
             "SELECT * FROM usage WHERE conversation_id = ?", (conversation_id,)
         ).fetchone()
         return dict(row) if row else None
+
+    def open_conversation(
+        self,
+        conversation_id: str,
+        awb: str,
+        *,
+        language: str | None = None,
+        reason_code: str | None = None,
+        status: str = "open",
+    ) -> None:
+        """FR-5.1 the console lists conversations out of this table."""
+        with self._lock:
+            self._db.execute(
+                """INSERT OR IGNORE INTO conversation
+                       (id, awb, status, language, reason_code, opened_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (conversation_id, awb, status, language, reason_code, _now()),
+            )
+            self._db.commit()
+
+    def add_message(
+        self,
+        conversation_id: str,
+        role: str,
+        text: str,
+        *,
+        language: str | None = None,
+        guard_verdict: str | None = None,
+    ) -> None:
+        """FR-5.3 the transcript."""
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO message
+                       (conversation_id, role, text, at, language, guard_verdict)
+                   VALUES (?,?,?,?,?,?)""",
+                (conversation_id, role, text, _now(), language, guard_verdict),
+            )
+            self._db.commit()
+
+    def update_conversation(self, conversation_id: str, **fields: Any) -> None:
+        allowed = {
+            "status",
+            "outcome",
+            "needs_human",
+            "opted_out",
+            "human_takeover",
+            "resolved_at",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return
+        assignments = ", ".join(f"{column} = ?" for column in updates)
+        with self._lock:
+            self._db.execute(
+                f"UPDATE conversation SET {assignments} WHERE id = ?",
+                (*updates.values(), conversation_id),
+            )
+            self._db.commit()
+
+    def save_session(
+        self,
+        conversation_id: str,
+        *,
+        api_key: str | None,
+        context: dict[str, Any],
+        proposal: dict[str, Any] | None,
+        status: str,
+        language: str | None,
+        outcome: str | None,
+        needs_human: bool,
+        opted_out: bool,
+        reminder_sent: bool,
+        draft: dict[str, Any] | None = None,
+    ) -> None:
+        """NFR-7 persist the live session so a restart mid-conversation survives.
+
+        A free-tier host can restart between two eval hook calls; without this
+        the pending proposal and the caller's TMS key would be gone.
+        """
+        with self._lock:
+            self._db.execute(
+                """UPDATE conversation SET
+                       api_key = ?, context = ?, proposal = ?, status = ?, language = ?,
+                       outcome = ?, needs_human = ?, opted_out = ?, reminder_sent = ?,
+                       draft = ?
+                   WHERE id = ?""",
+                (
+                    api_key,
+                    json.dumps(context, ensure_ascii=False),
+                    json.dumps(proposal, ensure_ascii=False) if proposal else None,
+                    status,
+                    language,
+                    outcome,
+                    int(needs_human),
+                    int(opted_out),
+                    int(reminder_sent),
+                    json.dumps(draft, ensure_ascii=False) if draft else None,
+                    conversation_id,
+                ),
+            )
+            self._db.commit()
+
+    def conversations(
+        self,
+        *,
+        status: str | None = None,
+        reason_code: str | None = None,
+        outcome: str | None = None,
+        language: str | None = None,
+        q: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """FR-5.1 live list, FR-5.2 filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, value in (
+            ("status", status),
+            ("reason_code", reason_code),
+            ("outcome", outcome),
+            ("language", language),
+        ):
+            if value:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if q:
+            clauses.append("awb LIKE ?")
+            params.append(f"%{q}%")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._db.execute(
+            f"SELECT * FROM conversation {where} ORDER BY opened_at DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        row = self._db.execute(
+            "SELECT * FROM conversation WHERE id = ?", (conversation_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def messages(self, conversation_id: str) -> list[dict[str, Any]]:
+        rows = self._db.execute(
+            "SELECT role, text, at, language, guard_verdict FROM message "
+            "WHERE conversation_id = ? ORDER BY id",
+            (conversation_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def close(self) -> None:
         self._db.close()

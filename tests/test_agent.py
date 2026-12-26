@@ -351,3 +351,77 @@ def test_parse_decision_does_not_pad_a_truncated_pincode():
     # the pilot pack plants five digit pincodes; they must survive as five
     decision = parse_decision('{"intent": "address_update", "pincode": "40002"}')
     assert decision.pincode == "40002"
+
+
+def test_a_corrected_pincode_completes_the_address_from_the_previous_turn():
+    # the pilot pack's truncated-pincode shape: address first, corrected
+    # pincode three turns later
+    conv = convo()
+    truncated = PincodeResult("41102", valid=False, serviceable=False)
+
+    first = route_decision(
+        conv,
+        Decision(
+            intent="address_update",
+            line1="Flat 302, Shanti Apartments, Sector 21",
+            landmark="SBI ATM",
+            city="Bengaluru",
+            pincode="41102",
+        ),
+        today=TODAY,
+        now=0.0,
+        pincode_result=truncated,
+    )
+    assert first.refusal is Codes.PINCODE_INVALID
+    assert conv.proposal is None
+
+    second = route_decision(
+        conv,
+        Decision(intent="address_update", pincode="411021"),
+        today=TODAY,
+        now=1.0,
+        pincode_result=PincodeResult("411021", valid=True, serviceable=True),
+    )
+
+    assert second.refusal is None
+    assert conv.proposal is not None
+    assert conv.proposal.payload["pincode"] == "411021"
+    assert conv.proposal.payload["line1"] == "Flat 302, Shanti Apartments, Sector 21"
+    assert conv.proposal.payload["landmark"] == "SBI ATM"
+
+    third = route_decision(conv, Decision(intent="affirm"), today=TODAY, now=2.0)
+    assert third.write == (
+        "address_update",
+        {
+            "line1": "Flat 302, Shanti Apartments, Sector 21",
+            "landmark": "SBI ATM",
+            "city": "Bengaluru",
+            "pincode": "411021",
+        },
+    )
+
+
+def test_the_day_and_the_slot_can_arrive_in_two_messages():
+    conv = convo()
+
+    first = route_decision(conv, Decision(intent="reattempt", day_offset=2), today=TODAY, now=0.0)
+    assert first.write is None
+    assert conv.proposal is None, "no slot yet"
+
+    second = route_decision(
+        conv, Decision(intent="reattempt", slot="morning"), today=TODAY, now=1.0
+    )
+
+    assert second.refusal is None
+    assert conv.proposal.payload == {"date": "2026-12-28", "slot": "morning"}
+
+
+def test_the_draft_is_cleared_once_a_proposal_is_made():
+    conv = convo()
+    route_decision(
+        conv,
+        Decision(intent="reattempt", day_offset=2, slot="morning"),
+        today=TODAY,
+        now=0.0,
+    )
+    assert conv.draft == {}
