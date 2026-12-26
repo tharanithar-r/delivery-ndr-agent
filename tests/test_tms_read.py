@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 from conftest import FakeClock, make_client
@@ -131,6 +133,39 @@ async def test_pause_holds_every_caller_on_that_key():
     limiter.pause("key-a", 10.0)
     await limiter.acquire("key-a")
     assert clock.t >= 10.0
+
+
+@pytest.mark.anyio
+async def test_a_waiter_honours_a_pause_that_arrives_while_it_sleeps():
+    # FR-2.2 a 429 pauses the whole key, including callers already waiting.
+    # A waiter that trusts the slot it read before sleeping fires too early.
+    clock = FakeClock()
+    limiter = RateLimiter(30, clock=clock, sleep=clock.sleep)
+    await limiter.acquire("key-a")
+
+    paused = []
+
+    async def sleep_then_pause(seconds: float) -> None:
+        await clock.sleep(seconds)
+        if not paused:
+            paused.append(True)
+            limiter.pause("key-a", limiter.interval)
+
+    limiter._sleep = sleep_then_pause
+    await limiter.acquire("key-a")
+
+    assert clock.t == pytest.approx(4.0)
+
+
+@pytest.mark.anyio
+async def test_concurrent_callers_are_spaced_out():
+    # FR-2.2 two callers must never claim the same slot
+    clock = FakeClock()
+    limiter = RateLimiter(30, clock=clock, sleep=clock.sleep)
+
+    await asyncio.gather(*(limiter.acquire("key-a") for _ in range(4)))
+
+    assert clock.t == pytest.approx(6.0)
 
 
 @pytest.mark.anyio

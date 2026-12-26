@@ -149,12 +149,18 @@ class RateLimiter:
         self._next: dict[str, float] = {}
 
     async def acquire(self, key: str) -> None:
-        now = self._clock()
-        ready = self._next.get(key, now)
-        if ready > now:
-            await self._sleep(ready - now)
+        while True:
             now = self._clock()
-        self._next[key] = max(now, ready) + self.interval
+            ready = self._next.get(key, now)
+            if ready <= now:
+                # No await between the read and the write, so this is atomic
+                # in the event loop: two callers can never claim one slot.
+                self._next[key] = now + self.interval
+                return
+            # Re-read after sleeping. Another caller may have pushed the
+            # bucket forward while this one waited, and a stale `ready`
+            # would let both fire at the same instant.
+            await self._sleep(ready - now)
 
     def pause(self, key: str, seconds: float) -> None:
         """FR-2.2. A 429 pauses the whole key, not just the call that got it."""
