@@ -17,6 +17,7 @@ venv/
 *.sqlite
 *.sqlite3
 .state/
+.reasonix/
 
 # Frontend
 node_modules/

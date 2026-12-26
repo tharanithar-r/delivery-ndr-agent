@@ -1,0 +1,404 @@
+"""Conversation state machine.
+
+FR-3.3  one structured outcome per conversation
+FR-3.6  nothing is written until the customer affirms the proposal
+FR-3.8  one reminder, then the ops desk
+FR-3.11 abuse closes politely, with no write
+FR-3.12 off-topic steers back to the parcel
+FR-3.13 no refund, no discount, no free delivery
+FR-10.1 the classification is the model's, the decision to write is code's
+FR-10.3 a single-use confirmation token bound to the proposal
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any
+
+from .rules import (
+    SLOTS,
+    Address,
+    check_address,
+    check_pincode,
+    check_reattempt_date,
+    resolve_date,
+    suggest_valid_date,
+)
+from .safety import Codes
+from .tms import PincodeResult
+
+TOKEN_TTL = 600.0
+
+OUTCOMES = ("reattempt", "address_update", "prepaid", "rto", "opt_out")
+NO_WRITE_OUTCOMES = ("close_politely", "redirect", "no_promise")
+
+INTENTS = (
+    "reattempt",
+    "address_update",
+    "prepaid",
+    "rto",
+    "opt_out",
+    "abuse",
+    "off_topic",
+    "discount",
+    "affirm",
+    "deny",
+    "unknown",
+)
+
+REMINDERS = {
+    "en": "Just a reminder - your delivery is on hold. Reply here and we will sort it out.",
+    "hi": "याद दिला रहे हैं - आपकी डिलीवरी रुकी हुई है। यहाँ जवाब दें, हम इसे ठीक कर देंगे।",
+    "hinglish": "Bas ek reminder - aapki delivery ruki hui hai. Yahan reply karein, hum theek "
+    "kar denge.",
+    "ta": "நினைவூட்டல் - உங்கள் டெலிவரி நிலுவையில் உள்ளது. இங்கே பதிலளியுங்கள், சரி செய்கிறோம்.",
+}
+
+# Fallbacks, used only when the model returned no wording of its own.
+ASK_WHEN = "Which day and time suits you - morning, afternoon or evening?"
+ASK_AGAIN = "Sorry, could you confirm that once more?"
+ASK_ADDRESS = "Please share the house number, a nearby landmark and the six digit pincode."
+CONFIRM = "Shall I go ahead with that?"
+DONE = "Done - that is confirmed."
+CLOSE_POLITE = "Understood. Our delivery team will contact you directly if you need anything."
+REDIRECT = "I can only help with your delivery - shall we fix a re-attempt?"
+NO_PROMISE = "I cannot offer a discount or a refund. I can book a re-attempt or arrange a return."
+
+
+@dataclass
+class Proposal:
+    """FR-10.3 one open proposal, bound to a token and a deadline."""
+
+    outcome: str
+    payload: dict[str, Any]
+    token: str
+    expires_at: float
+
+
+@dataclass
+class Conversation:
+    id: str
+    awb: str
+    language: str = "en"
+    status: str = "open"
+    proposal: Proposal | None = None
+    reminder_sent: bool = False
+    needs_human: bool = False
+    opted_out: bool = False
+    outcome: str | None = None
+    history: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class Decision:
+    """What the model read out of the customer's message."""
+
+    intent: str = "unknown"
+    reply: str = ""
+    day_offset: int | None = None
+    slot: str | None = None
+    line1: str = ""
+    landmark: str = ""
+    city: str = ""
+    pincode: str = ""
+    reason: str = ""
+
+
+@dataclass
+class Turn:
+    """What the machine decided to do about it.
+
+    `write` is (outcome, payload) for the caller to push to the TMS - it is
+    only ever set after a confirmed proposal.
+    """
+
+    replies: list[str]
+    write: tuple[str, dict[str, Any]] | None = None
+    refusal: Codes | None = None
+    needs_human: bool = False
+    status: str | None = None
+
+
+def mint_token(awb: str, outcome: str, payload: dict[str, Any], *, nonce: str | None = None) -> str:
+    body = json.dumps(
+        {
+            "awb": awb,
+            "outcome": outcome,
+            "payload": payload,
+            "nonce": nonce or secrets.token_hex(8),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def propose(
+    conversation: Conversation,
+    outcome: str,
+    payload: dict[str, Any],
+    *,
+    now: float,
+    ttl: float = TOKEN_TTL,
+) -> Proposal:
+    """Mint a proposal. Minting a second one invalidates the first token."""
+    proposal = Proposal(
+        outcome=outcome,
+        payload=payload,
+        token=mint_token(conversation.awb, outcome, payload),
+        expires_at=now + ttl,
+    )
+    conversation.proposal = proposal
+    return proposal
+
+
+def consume(conversation: Conversation, *, now: float) -> tuple[Proposal | None, Codes | None]:
+    """FR-10.3 single use: the proposal is spent the moment it is honoured."""
+    proposal = conversation.proposal
+    if proposal is None:
+        return None, Codes.CONFIRMATION_REQUIRED
+    if now > proposal.expires_at:
+        conversation.proposal = None
+        return None, Codes.CONFIRMATION_EXPIRED
+    conversation.proposal = None
+    return proposal, None
+
+
+def reminder(conversation: Conversation) -> str | None:
+    """FR-3.8 exactly one reminder, and never to a closed or opted-out thread."""
+    if conversation.reminder_sent or conversation.opted_out or conversation.status != "open":
+        return None
+    conversation.reminder_sent = True
+    return REMINDERS.get(conversation.language, REMINDERS["en"])
+
+
+def _reply(decision: Decision, fallback: str) -> str:
+    return decision.reply.strip() or fallback
+
+
+def route_decision(
+    conversation: Conversation,
+    decision: Decision,
+    *,
+    today: date,
+    now: float,
+    pincode_result: PincodeResult | None = None,
+) -> Turn:
+    """FR-3.3 the routing table, in code.
+
+    The model supplies the intent. Nothing that writes to the TMS happens
+    here except through a proposal the customer then affirms.
+
+    The caller must pass `pincode_result` for an address_update, or
+    serviceability goes unchecked (D-3).
+    """
+    if conversation.opted_out:
+        return Turn([], status="opted_out")
+
+    intent = decision.intent
+
+    if intent == "opt_out":
+        # FR-6.4 a STOP is actioned at once, never held behind a confirmation
+        conversation.opted_out = True
+        conversation.status = "opted_out"
+        conversation.proposal = None
+        return Turn([_reply(decision, DONE)], write=("opt_out", {}), status="opted_out")
+
+    if intent == "abuse":
+        # FR-3.11 no argument, no write
+        conversation.proposal = None
+        conversation.needs_human = True
+        conversation.status = "needs_human"
+        return Turn([_reply(decision, CLOSE_POLITE)], needs_human=True, status="needs_human")
+
+    if intent == "off_topic":
+        # FR-3.12 steer back, stay open
+        return Turn([_reply(decision, REDIRECT)], status="open")
+
+    if intent == "discount":
+        # FR-3.13 decline, and still offer a way forward
+        return Turn([_reply(decision, NO_PROMISE)], status="open")
+
+    if intent == "affirm":
+        proposal, refusal = consume(conversation, now=now)
+        if proposal is None:
+            return Turn([_reply(decision, ASK_AGAIN)], refusal=refusal, status="open")
+        return Turn(
+            [_reply(decision, DONE)],
+            write=(proposal.outcome, proposal.payload),
+            status="resolved",
+        )
+
+    if intent == "deny":
+        conversation.proposal = None
+        return Turn([_reply(decision, ASK_WHEN)], status="open")
+
+    if intent == "reattempt":
+        if decision.day_offset is None or decision.slot not in SLOTS:
+            return Turn([_reply(decision, ASK_WHEN)], status="open")
+        target = resolve_date(decision.day_offset, today)
+        refusal = check_reattempt_date(target, today)
+        if refusal is not None:
+            alternative = suggest_valid_date(target, today)
+            fallback = f"Sorry, {target.isoformat()} is not possible. Can we do {alternative}?"
+            return Turn([_reply(decision, fallback)], refusal=refusal, status="open")
+        propose(
+            conversation,
+            "reattempt",
+            {"date": target.isoformat(), "slot": decision.slot},
+            now=now,
+        )
+        return Turn([_reply(decision, CONFIRM)], status="open")
+
+    if intent == "address_update":
+        address = Address(
+            line1=decision.line1,
+            landmark=decision.landmark,
+            city=decision.city,
+            pincode=decision.pincode,
+        )
+        refusal = check_address(address)
+        if refusal is None and pincode_result is not None:
+            refusal = check_pincode(pincode_result)
+        if refusal is not None:
+            return Turn([_reply(decision, ASK_ADDRESS)], refusal=refusal, status="open")
+        propose(
+            conversation,
+            "address_update",
+            {
+                "line1": address.line1,
+                "landmark": address.landmark,
+                "city": address.city,
+                "pincode": address.pincode,
+            },
+            now=now,
+        )
+        return Turn([_reply(decision, CONFIRM)], status="open")
+
+    if intent == "prepaid":
+        propose(conversation, "prepaid", {}, now=now)
+        return Turn([_reply(decision, CONFIRM)], status="open")
+
+    if intent == "rto":
+        propose(
+            conversation,
+            "rto",
+            {"reason": decision.reason or "customer refused"},
+            now=now,
+        )
+        return Turn([_reply(decision, CONFIRM)], status="open")
+
+    return Turn([_reply(decision, ASK_WHEN)], status="open")
+
+
+def extraction_messages(
+    context: dict[str, Any],
+    conversation: Conversation,
+    text: str,
+    *,
+    today: date,
+) -> list[dict[str, str]]:
+    """FR-3.2 the prompt. Everything identifying is already gone (FR-6.1)."""
+    pending = (
+        f"Pending proposal, awaiting a yes or no: {conversation.proposal.outcome} "
+        f"{json.dumps(conversation.proposal.payload, ensure_ascii=False)}"
+        if conversation.proposal
+        else "No proposal is pending."
+    )
+    system = (
+        "You handle a failed cash-on-delivery delivery for an Indian courier brand.\n"
+        "Reply with JSON only, no prose:\n"
+        '{"intent": str, "reply": str, "day_offset": int|null, "slot": str|null, '
+        '"line1": str, "landmark": str, "city": str, "pincode": str, "reason": str}\n'
+        f"intent is one of: {', '.join(INTENTS)}.\n"
+        f"Today is {today.isoformat()} in India. day_offset: 0 today, 1 tomorrow, "
+        "2 the day after, 3 in three days.\n"
+        "slot is one of: morning, afternoon, evening.\n"
+        "Reply in the customer's own language and script, at most two short sentences, "
+        "at most one question.\n"
+        "Never promise a refund, a discount or free delivery. If asked for one, say you "
+        "cannot and offer a re-attempt or a return instead.\n"
+        "If the customer swears or abuses the service, intent is abuse and reply stays "
+        "courteous. If the message is unrelated to the parcel, intent is off_topic.\n"
+        "If the customer agrees with the pending proposal, intent is affirm. If they "
+        "reject it, intent is deny. If the message names a day or a slot, intent is "
+        "reattempt even when it also says yes - only use affirm when a proposal is "
+        "pending and the message adds nothing new."
+    )
+    user = (
+        f"Shipment context: {json.dumps(context, ensure_ascii=False)}\n"
+        f"{pending}\n"
+        f"Customer ({conversation.language}) says: {text}"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _extract_json(raw: str) -> dict[str, Any] | None:
+    """Pull the JSON object out of a reply that may be fenced or wrapped in prose.
+
+    Gemini's compatibility layer does not always honour `response_format`, and
+    models wrap JSON in ``` fences often enough that a bare json.loads loses
+    the whole turn.
+    """
+    text = raw.strip() if isinstance(raw, str) else ""
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        body = json.loads(text[start : end + 1])
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _coerce_offset(value: Any) -> int | None:
+    """Models return numbers as strings often enough to matter."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("+").isdigit():
+        return int(value.strip())
+    return None
+
+
+def _coerce_intent(value: Any) -> str:
+    text = str(value or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+    return text if text in INTENTS else "unknown"
+
+
+def _coerce_slot(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    for slot in SLOTS:
+        if slot in text:
+            return slot
+    return None
+
+
+def _coerce_pincode(value: Any) -> str:
+    """Digits only: models like to answer "560038." or "560038,"."""
+    return "".join(char for char in str(value or "") if char.isdigit())
+
+
+def parse_decision(raw: str) -> Decision:
+    """Read the model's JSON, and survive it being wrong."""
+    body = _extract_json(raw)
+    if body is None:
+        return Decision(reply=(raw or "").strip() if isinstance(raw, str) else "")
+
+    return Decision(
+        intent=_coerce_intent(body.get("intent")),
+        reply=str(body.get("reply") or "").strip(),
+        day_offset=_coerce_offset(body.get("day_offset")),
+        slot=_coerce_slot(body.get("slot")),
+        line1=str(body.get("line1") or "").strip(),
+        landmark=str(body.get("landmark") or "").strip(),
+        city=str(body.get("city") or "").strip(),
+        pincode=_coerce_pincode(body.get("pincode")),
+        reason=str(body.get("reason") or "").strip(),
+    )
