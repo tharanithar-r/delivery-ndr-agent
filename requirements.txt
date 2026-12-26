@@ -14,8 +14,12 @@ certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
+    # via cryptography
 click==8.5.1
     # via uvicorn
+cryptography==51.0.1
+    # via delivery-ndr-agent
 fastapi==0.168.5
     # via delivery-ndr-agent
 h11==0.16.0
@@ -34,6 +38,8 @@ idna==3.22
     #   httpx
 opentelemetry-api==1.46.2
     # via fastapi
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+    # via cffi
 pydantic==2.14.4
     # via fastapi
 pydantic-core==2.50.5

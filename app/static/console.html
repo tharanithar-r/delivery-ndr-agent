@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NDR Rescue — Ops console</title>
+<style>
+  :root { --line:#e2e5ea; --muted:#6b7280; --ink:#111827; --accent:#0f766e; --bg:#f8fafc; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:14px 20px; background:#fff; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; }
+  h1 { font-size:16px; margin:0; letter-spacing:-0.01em; }
+  .sub { color:var(--muted); font-size:12px; }
+  .filters { display:flex; gap:8px; flex-wrap:wrap; padding:12px 20px; background:#fff; border-bottom:1px solid var(--line); }
+  select, input, button { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  button { cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  main { display:grid; grid-template-columns:minmax(320px,1fr) 1.4fr; gap:0; height:calc(100vh - 122px); }
+  #list { overflow:auto; border-right:1px solid var(--line); background:#fff; }
+  .row { padding:10px 16px; border-bottom:1px solid var(--line); cursor:pointer; display:grid; grid-template-columns:1fr auto; gap:4px 12px; }
+  .row:hover { background:#f1f5f9; }
+  .row.sel { background:#ecfdf5; box-shadow:inset 3px 0 0 var(--accent); }
+  .awb { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
+  .pill { font-size:11px; padding:1px 7px; border-radius:99px; border:1px solid var(--line); color:var(--muted); }
+  .pill.open { border-color:#bae6fd; background:#f0f9ff; color:#0369a1; }
+  .pill.resolved { border-color:#bbf7d0; background:#f0fdf4; color:#15803d; }
+  .pill.needs_human { border-color:#fed7aa; background:#fff7ed; color:#c2410c; }
+  .pill.opted_out { border-color:#e5e7eb; background:#f3f4f6; color:#4b5563; }
+  #detail { overflow:auto; padding:16px 20px; }
+  .meta { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+  .msg { max-width:78%; padding:8px 12px; border-radius:12px; margin:6px 0; }
+  .msg.customer { background:#fff; border:1px solid var(--line); }
+  .msg.agent { background:#dcfce7; margin-left:auto; }
+  .msg.ops { background:#e0e7ff; margin-left:auto; }
+  .who { font-size:11px; color:var(--muted); margin-bottom:2px; }
+  .tl { margin-top:18px; border-top:1px solid var(--line); padding-top:12px; }
+  .tl li { font-size:12px; color:var(--muted); margin:2px 0; }
+  .empty { color:var(--muted); padding:24px; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NDR Rescue — Ops console</h1>
+  <span class="sub" id="metrics"></span>
+  <span class="sub" id="count">loading…</span>
+  <a class="sub" href="/guardrails">guardrails →</a>
+</header>
+
+<div class="filters">
+  <select id="f-status">
+    <option value="">any status</option>
+    <option value="open">open</option>
+    <option value="resolved">resolved</option>
+    <option value="needs_human">needs human</option>
+    <option value="opted_out">opted out</option>
+  </select>
+  <select id="f-reason">
+    <option value="">any reason</option>
+    <option>CUSTOMER_NOT_REACHABLE</option>
+    <option>ADDRESS_ISSUE</option>
+    <option>FUTURE_DELIVERY_REQUESTED</option>
+    <option>CUSTOMER_REFUSED</option>
+    <option>COD_NOT_READY</option>
+  </select>
+  <select id="f-outcome">
+    <option value="">any outcome</option>
+    <option>reattempt</option>
+    <option>address_update</option>
+    <option>prepaid</option>
+    <option>rto</option>
+    <option>opt_out</option>
+  </select>
+  <select id="f-language">
+    <option value="">any language</option>
+    <option>en</option>
+    <option>hi</option>
+    <option>hinglish</option>
+    <option>ta</option>
+  </select>
+  <input id="f-q" placeholder="search AWB" autocomplete="off">
+</div>
+
+<main>
+  <div id="list"></div>
+  <div id="detail"><p class="empty">Pick a conversation.</p></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let selected = null;
+
+function qs() {
+  const p = new URLSearchParams();
+  for (const [el, key] of [["f-status","status"],["f-reason","reason_code"],["f-outcome","outcome"],["f-language","language"],["f-q","q"]]) {
+    const v = $(el).value.trim();
+    if (v) p.set(key, v);
+  }
+  return p.toString();
+}
+
+async function loadList() {
+  const res = await fetch("/api/conversations" + (qs() ? "?" + qs() : ""));
+  const { conversations } = await res.json();
+  $("count").textContent = conversations.length + " conversation" + (conversations.length === 1 ? "" : "s");
+  $("list").innerHTML = conversations.map((c) => `
+    <div class="row ${c.id === selected ? "sel" : ""}" data-id="${c.id}">
+      <span class="awb">${c.awb}</span>
+      <span class="pill ${c.status}">${c.status}</span>
+      <span class="sub">${c.reason_code || ""} · ${c.language || "?"}${c.outcome ? " · " + c.outcome : ""}</span>
+    </div>`).join("") || '<p class="empty">No conversations match.</p>';
+  document.querySelectorAll(".row").forEach((row) =>
+    row.addEventListener("click", () => select(row.dataset.id)));
+}
+
+function renderTranscript(messages) {
+  if (!messages.length) return '<p class="empty">No messages yet.</p>';
+  return messages.map((m) => `
+    <div class="msg ${m.role}">
+      <div class="who">${m.role} · ${m.at}</div>${escapeHtml(m.text)}
+    </div>`).join("");
+}
+
+async function select(id) {
+  selected = id;
+  await loadDetail();
+  loadList();
+}
+
+async function loadDetail() {
+  if (!selected) return;
+  const res = await fetch("/api/conversations/" + selected);
+  if (!res.ok) return;
+  const { conversation: c, messages, timeline } = await res.json();
+
+  $("detail").innerHTML = `
+    <div class="meta">
+      <span class="awb">${c.awb}</span>
+      <span class="pill ${c.status}">${c.status}</span>
+      <span class="pill">${c.reason_code || "—"}</span>
+      <span class="pill">${c.language || "?"}</span>
+      ${c.outcome ? `<span class="pill">${c.outcome}</span>` : ""}
+    </div>
+    ${renderTranscript(messages)}
+    <div class="filters" style="padding:12px 0;background:none;border:0">
+      ${c.human_takeover
+        ? '<span class="sub">You have taken over — the agent is paused.</span>'
+        : '<button class="primary" id="takeover">Take over</button>'}
+      <input id="ops-text" placeholder="reply as ops…" style="flex:1">
+      <button id="ops-send">Send</button>
+    </div>
+    <div class="tl">
+      <strong>Timeline</strong>
+      <ul>${timeline.map((t) => `<li><code>${t.at}</code> ${t.event} ${escapeHtml(t.detail || "")}</li>`).join("")}</ul>
+    </div>`;
+
+  $("takeover")?.addEventListener("click", async () => {
+    await fetch(`/api/conversations/${selected}/takeover`, { method: "POST" });
+    loadDetail();
+  });
+  $("ops-send").addEventListener("click", async () => {
+    const text = $("ops-text").value.trim();
+    if (!text) return;
+    await fetch(`/api/conversations/${selected}/reply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    loadDetail();
+  });
+}
+
+function escapeHtml(s) {
+  return (s || "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+}
+
+async function loadMetrics() {
+  const m = await (await fetch("/api/metrics")).json();
+  const secs = m.median_time_to_resolve_s ?? "–";
+  const per = m.cost_per_rescue_inr ?? "–";
+  $("metrics").textContent =
+    `contacted ${m.contacted} · resolved ${m.resolved} · rescued ${m.rescued_pct}% · ` +
+    `median ${secs}s · ₹${m.cost_inr} spent · ₹${per} per rescue`;
+}
+
+["f-status","f-reason","f-outcome","f-language"].forEach((id) => $(id).addEventListener("change", loadList));
+$("f-q").addEventListener("input", loadList);
+
+loadList();
+loadMetrics();
+setInterval(() => { loadList(); loadDetail(); loadMetrics(); }, 3000);
+</script>
+</body>
+</html>
