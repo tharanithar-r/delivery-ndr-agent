@@ -1,3 +1,5 @@
+import pytest
+
 from app.ingest import to_row
 from app.store import Store
 
@@ -85,3 +87,15 @@ def test_store_survives_a_reopen(tmp_path):
     assert reopened.ndr("AWB1") is not None
     assert len(reopened.timeline("AWB1")) == 1
     reopened.close()
+
+
+def test_usage_accumulates_per_conversation():
+    # FR-5.6 four LLM calls in one conversation add up to one row
+    store = Store()
+    store.add_usage("C1", "gpt-4o-mini", 100, 20, 0.01)
+    store.add_usage("C1", "gpt-4o-mini", 50, 10, 0.005)
+
+    row = store.usage("C1")
+    assert row["prompt_tokens"] == 150
+    assert row["completion_tokens"] == 30
+    assert row["cost_inr"] == pytest.approx(0.015)

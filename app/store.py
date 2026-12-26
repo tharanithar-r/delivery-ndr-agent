@@ -162,5 +162,34 @@ class Store:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def add_usage(
+        self,
+        conversation_id: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_inr: float,
+    ) -> None:
+        """FR-5.6 accumulate tokens and cost for one conversation."""
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO usage
+                       (conversation_id, model, prompt_tokens, completion_tokens, cost_inr)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(conversation_id) DO UPDATE SET
+                       model = excluded.model,
+                       prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                       completion_tokens = completion_tokens + excluded.completion_tokens,
+                       cost_inr = cost_inr + excluded.cost_inr""",
+                (conversation_id, model, prompt_tokens, completion_tokens, cost_inr),
+            )
+            self._db.commit()
+
+    def usage(self, conversation_id: str) -> dict[str, Any] | None:
+        row = self._db.execute(
+            "SELECT * FROM usage WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
     def close(self) -> None:
         self._db.close()
