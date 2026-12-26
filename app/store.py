@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import statistics
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -271,6 +272,50 @@ class Store:
                 (*updates.values(), conversation_id),
             )
             self._db.commit()
+
+    def mark_resolved(self, conversation_id: str) -> None:
+        """FR-5.5 stamp the moment the conversation reached an outcome."""
+        with self._lock:
+            self._db.execute(
+                "UPDATE conversation SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL",
+                (_now(), conversation_id),
+            )
+            self._db.commit()
+
+    def metrics(self) -> dict[str, Any]:
+        """FR-5.5 contacted, resolved, rescued share, time to resolve, Rs per rescue."""
+        row = self._db.execute(
+            """SELECT COUNT(*) AS contacted,
+                      SUM(CASE WHEN outcome IS NOT NULL THEN 1 ELSE 0 END) AS resolved,
+                      SUM(CASE WHEN outcome IN ('reattempt','address_update','prepaid')
+                               THEN 1 ELSE 0 END) AS rescued
+               FROM conversation"""
+        ).fetchone()
+        contacted = row["contacted"] or 0
+        rescued = row["rescued"] or 0
+
+        spans = [
+            (
+                datetime.fromisoformat(span["resolved_at"])
+                - datetime.fromisoformat(span["opened_at"])
+            ).total_seconds()
+            for span in self._db.execute(
+                "SELECT opened_at, resolved_at FROM conversation WHERE resolved_at IS NOT NULL"
+            )
+        ]
+        cost = self._db.execute("SELECT COALESCE(SUM(cost_inr), 0) AS total FROM usage").fetchone()[
+            "total"
+        ]
+
+        return {
+            "contacted": contacted,
+            "resolved": row["resolved"] or 0,
+            "rescued": rescued,
+            "rescued_pct": round(100 * rescued / contacted, 1) if contacted else 0.0,
+            "median_time_to_resolve_s": round(statistics.median(spans), 1) if spans else None,
+            "cost_inr": round(cost, 4),
+            "cost_per_rescue_inr": round(cost / rescued, 4) if rescued else None,
+        }
 
     def save_session(
         self,

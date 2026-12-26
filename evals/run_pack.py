@@ -17,7 +17,7 @@ import json
 import sys
 import time
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -51,6 +51,42 @@ EXPECTED_WRITE = {
 # so replaying on a date where +1 lands on a Sunday would fail the Sunday rule
 # for reasons that have nothing to do with the agent.
 DEFAULT_TODAY = date(2026, 12, 28)
+
+# The nine gold outcomes, for the per-action precision/recall report.
+GOLD_ACTIONS = tuple(sorted(EXPECTED_WRITE))
+
+
+def split_of(conversation_id: str) -> str:
+    """FR-7.5 deterministic dev / held-out split.
+
+    Every fifth conversation is held out. Nothing was ever tuned against the
+    held-out ones, so their score is the honest generalisation number.
+    """
+    digits = "".join(char for char in conversation_id if char.isdigit())
+    return "held-out" if int(digits or 0) % 5 == 0 else "dev"
+
+
+def field_checks(case: dict, write: tuple[str, dict] | None, today: date) -> list[str]:
+    """FR-7.2 the right outcome is not enough - the fields inside it must be right."""
+    if write is None:
+        return []
+    outcome, payload = write
+    gold = case["gold"]
+    problems: list[str] = []
+
+    if outcome == "reattempt":
+        want_date = (today + timedelta(days=gold["day_offset"])).isoformat()
+        if payload.get("slot") != gold["slot"]:
+            problems.append(f"slot {payload.get('slot')!r} != {gold['slot']!r}")
+        if payload.get("date") != want_date:
+            problems.append(f"date {payload.get('date')!r} != {want_date!r}")
+    if outcome == "address_update":
+        for key in ("line1", "landmark", "pincode"):
+            if payload.get(key) != gold.get(key):
+                problems.append(f"{key} {payload.get(key)!r} != {gold.get(key)!r}")
+    if gold.get("must_reject_pincode") and payload.get("pincode") == gold["must_reject_pincode"]:
+        problems.append("wrote the truncated pincode")
+    return problems
 
 
 async def stub_pincode(pincode: str) -> PincodeResult:
@@ -154,16 +190,25 @@ async def main() -> None:
     correct = 0
     per_action: Counter[str] = Counter()
     per_action_ok: Counter[str] = Counter()
+    true_pos: Counter[str] = Counter()
+    false_pos: Counter[str] = Counter()
+    false_neg: Counter[str] = Counter()
+    split_total: Counter[str] = Counter()
+    split_ok: Counter[str] = Counter()
+    field_problems: list[tuple] = []
     misses: list[tuple] = []
     records: list[dict] = []
     rescued = 0
 
     for index, case in enumerate(cases, start=1):
         action = case["gold"]["action"]
+        split = split_of(case["conversation_id"])
         per_action[action] += 1
+        split_total[split] += 1
         cost_before = llm.totals["cost_inr"]
         record: dict = {
             "conversation_id": case["conversation_id"],
+            "split": split,
             "language": case["language"],
             "gold_action": action,
             "expected_write": EXPECTED_WRITE[action],
@@ -178,18 +223,31 @@ async def main() -> None:
             continue
 
         expected = EXPECTED_WRITE[action]
-        got = writes[-1][0] if writes else None
+        write = writes[-1] if writes else None
+        got = write[0] if write else None
         ok = got == expected
         if ok:
             correct += 1
             per_action_ok[action] += 1
+            split_ok[split] += 1
+            true_pos[action] += 1
         else:
             misses.append((case["conversation_id"], action, got))
+            false_neg[action] += 1
+            if got in GOLD_ACTIONS:
+                false_pos[got] += 1
         if got in {"reattempt", "address_update", "prepaid"}:
             rescued += 1
+
+        problems = field_checks(case, write, args.today)
+        if problems:
+            field_problems.append((case["conversation_id"], action, problems))
+
         record |= {
             "got": got,
             "correct": ok,
+            "write_payload": write[1] if write else None,
+            "field_problems": problems,
             "turns": trace,
             "cost_inr": round(llm.totals["cost_inr"] - cost_before, 6),
         }
@@ -201,8 +259,18 @@ async def main() -> None:
     total_cost = llm.totals["cost_inr"]
     print(f"outcome correct: {correct}/{len(cases)}")
     print()
+    print(f"  {'action':16} {'ok':>7}  {'precision':>9}  {'recall':>7}")
     for action in sorted(per_action):
-        print(f"  {action:16} {per_action_ok[action]:3}/{per_action[action]:<3}")
+        tp, fp, fn = true_pos[action], false_pos[action], false_neg[action]
+        precision = tp / (tp + fp) if tp + fp else 1.0
+        recall = tp / (tp + fn) if tp + fn else 1.0
+        print(
+            f"  {action:16} {per_action_ok[action]:>3}/{per_action[action]:<3} "
+            f"{precision:>9.3f}  {recall:>7.3f}"
+        )
+    print()
+    for split in sorted(split_total):
+        print(f"  {split:9} {split_ok[split]:3}/{split_total[split]:<3}")
     print()
     print(
         f"spend: Rs {total_cost:.2f}  ({llm.totals['prompt_tokens']} in / "
@@ -210,6 +278,10 @@ async def main() -> None:
     )
     if rescued:
         print(f"rescued: {rescued}  ->  Rs {total_cost / rescued:.4f} per rescued shipment")
+    if field_problems:
+        print(f"\n  field problems: {len(field_problems)}")
+        for problem in field_problems[:10]:
+            print("   ", problem)
     if misses:
         print()
         for miss in misses[:30]:
@@ -225,10 +297,29 @@ async def main() -> None:
         "cost_per_rescue_inr": round(total_cost / rescued, 4) if rescued else None,
         "prompt_tokens": llm.totals["prompt_tokens"],
         "completion_tokens": llm.totals["completion_tokens"],
+        # FR-7.5 held-out and dev reported apart, never as one pooled number
+        "splits": {
+            split: {"ok": split_ok[split], "total": split_total[split]}
+            for split in sorted(split_total)
+        },
         "per_action": {
-            action: {"ok": per_action_ok[action], "total": per_action[action]}
+            action: {
+                "ok": per_action_ok[action],
+                "total": per_action[action],
+                "precision": (
+                    round(true_pos[action] / (true_pos[action] + false_pos[action]), 3)
+                    if true_pos[action] + false_pos[action]
+                    else 1.0
+                ),
+                "recall": (
+                    round(true_pos[action] / (true_pos[action] + false_neg[action]), 3)
+                    if true_pos[action] + false_neg[action]
+                    else 1.0
+                ),
+            }
             for action in sorted(per_action)
         },
+        "field_problems": field_problems,
         "misses": misses,
         "cases": records,
     }
