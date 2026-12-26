@@ -1,18 +1,24 @@
-"""TMS read client.
+"""TMS client.
 
 FR-2.1 retries with exponential backoff and jitter
 FR-2.2 one rate limit bucket per API key, honouring Retry-After
 FR-2.3 paginated NDR listing and a single lookup by AWB
+FR-2.4 one deterministic idempotency key per logical action
+FR-2.5 a lost write response is reconciled by reading the shipment back
+FR-2.6 a re-attempt is never written over a different one
 FR-3.4 / D-3 shipment state and pincode serviceability
+FR-4.2 the right endpoint per outcome
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import random
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +42,80 @@ class PincodeResult:
     pincode: str
     valid: bool
     serviceable: bool
+
+
+@dataclass(frozen=True)
+class WriteResult:
+    """Outcome of one write attempt.
+
+    `applied`     the TMS answered 2xx
+    `reconciled`  the intent is visible on the shipment, but no 2xx was seen
+                  - the response was lost, or the write was already done
+    `conflict`    refused to write: the shipment already carries a different
+                  re-attempt (FR-2.6). Needs a human.
+    """
+
+    action: str
+    idempotency_key: str
+    status: str
+    attempts: int = 0
+    response: dict[str, Any] | None = None
+    shipment: dict[str, Any] | None = None
+
+
+def idempotency_key(api_key: str, awb: str, action: str, payload: dict[str, Any]) -> str:
+    """FR-2.4 deterministic from the logical action, never a fresh uuid per try.
+
+    Retrying the same intent reuses the key so the TMS dedupes it. Changing
+    the slot or the address changes the key, because that is a new intent.
+
+    `note` is excluded: it is annotation, not intent, and a retry with a
+    reworded note must not read as a second booking. The tenant hash keeps
+    two API keys from colliding on the same key space.
+    """
+    semantic = {k: v for k, v in payload.items() if k != "note"}
+    canonical = json.dumps(
+        {
+            "tenant": hashlib.sha256(api_key.encode()).hexdigest()[:8],
+            "awb": awb,
+            "action": action,
+            "payload": semantic,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+Matcher = Callable[[dict[str, Any], dict[str, Any]], bool]
+
+
+def matches_reattempt(shipment: dict[str, Any], payload: dict[str, Any]) -> bool:
+    return shipment.get("next_attempt") == {"date": payload["date"], "slot": payload["slot"]}
+
+
+def matches_address(shipment: dict[str, Any], payload: dict[str, Any]) -> bool:
+    # The TMS keeps the landmark on the address, so all three are comparable.
+    address = shipment.get("address") or {}
+    return (
+        address.get("line1") == payload["line1"]
+        and address.get("landmark") == payload["landmark"]
+        and address.get("pincode") == payload["pincode"]
+    )
+
+
+def matches_prepaid(shipment: dict[str, Any], payload: dict[str, Any]) -> bool:
+    # The TMS parks the shipment at PREPAID_PENDING and sends a payment link.
+    return shipment.get("payment_mode") in {"PREPAID", "PREPAID_PENDING"}
+
+
+def matches_rto(shipment: dict[str, Any], payload: dict[str, Any]) -> bool:
+    return shipment.get("status") == "RTO_CONFIRMED"
+
+
+def matches_opt_out(shipment: dict[str, Any], payload: dict[str, Any]) -> bool:
+    return shipment.get("opted_out") is True
 
 
 class TmsError(Exception):
@@ -212,6 +292,131 @@ class TmsClient:
             valid=bool(body.get("valid")),
             serviceable=bool(body.get("serviceable")),
         )
+
+    async def _reconcile(
+        self, awb: str, matcher: Matcher, payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """FR-2.5 read the shipment back and compare observed state to intent."""
+        try:
+            shipment = await self.get_shipment(awb)
+        except TmsError:
+            return None
+        return shipment if matcher(shipment, payload) else None
+
+    async def _write(
+        self,
+        awb: str,
+        action: str,
+        endpoint: str,
+        payload: dict[str, Any],
+        matcher: Matcher,
+        *,
+        key_payload: dict[str, Any] | None = None,
+    ) -> WriteResult:
+        """POST one write, retrying with the same idempotency key.
+
+        FR-2.4 a retry of the same intent reuses the key.
+        FR-2.5 a timeout or 5xx does not mean the write failed, so the
+        shipment is read back before retrying. Never assume, always look.
+        """
+        key = idempotency_key(self.api_key, awb, action, key_payload or payload)
+        last: Exception | None = None
+
+        for attempt in range(self.max_attempts):
+            await self.limiter.acquire(self.api_key)
+            try:
+                response = await self._http.post(
+                    f"/v1/shipments/{awb}/{endpoint}",
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Idempotency-Key": key,
+                    },
+                )
+            except httpx.TransportError as exc:
+                last = exc
+                if found := await self._reconcile(awb, matcher, payload):
+                    return WriteResult(action, key, "reconciled", attempt + 1, None, found)
+                if attempt + 1 < self.max_attempts:
+                    await self._backoff(attempt)
+                continue
+
+            if response.status_code == 429:
+                self.limiter.pause(self.api_key, _retry_after(response))
+                last = _error(response)
+                continue
+            if response.status_code >= 500:
+                last = _error(response)
+                if found := await self._reconcile(awb, matcher, payload):
+                    return WriteResult(action, key, "reconciled", attempt + 1, None, found)
+                if attempt + 1 < self.max_attempts:
+                    await self._backoff(attempt)
+                continue
+            if response.status_code >= 400:
+                raise _error(response)
+            return WriteResult(action, key, "applied", attempt + 1, response.json(), None)
+
+        raise last or TmsError(0, "RETRIES_EXHAUSTED", f"write {action} failed")
+
+    async def reattempt(
+        self, awb: str, date: str, slot: str, note: str = "", *, replace: bool = False
+    ) -> WriteResult:
+        """FR-4.2 schedule a re-attempt.
+
+        FR-2.6 reads the shipment first. The TMS overwrites an existing
+        re-attempt without complaint and appends a second REATTEMPT_SCHEDULED,
+        so this guard is the only thing standing between a changed slot and a
+        double-booked courier.
+
+        A different slot already on the shipment is a conflict by default.
+        Pass replace=True when the customer is deliberately moving a booking
+        that this conversation made itself.
+        """
+        payload = {"date": date, "slot": slot, "note": note}
+        existing = (await self.get_shipment(awb)).get("next_attempt")
+        wanted = {"date": date, "slot": slot}
+
+        if existing == wanted:
+            key = idempotency_key(self.api_key, awb, "reattempt", payload)
+            return WriteResult("reattempt", key, "reconciled", 0, None, existing)
+        if existing and not replace:
+            key = idempotency_key(self.api_key, awb, "reattempt", payload)
+            return WriteResult("reattempt", key, "conflict", 0, None, existing)
+
+        # When replacing, fold the superseded booking into the key material.
+        # Without it, moving the slot A to B and back to A would regenerate
+        # the first write's key, and the TMS would replay its cached 200
+        # instead of applying the move back.
+        key_payload = {**payload, "supersedes": existing} if existing else payload
+        return await self._write(
+            awb,
+            "reattempt",
+            "reattempt",
+            payload,
+            matches_reattempt,
+            key_payload=key_payload,
+        )
+
+    async def update_address(
+        self, awb: str, line1: str, landmark: str, city: str, pincode: str
+    ) -> WriteResult:
+        """FR-4.2 correct the address. The caller checks the pincode first (FR-3.4)."""
+        payload = {"line1": line1, "landmark": landmark, "city": city, "pincode": pincode}
+        return await self._write(awb, "address_update", "address", payload, matches_address)
+
+    async def switch_to_prepaid(self, awb: str) -> WriteResult:
+        """FR-4.2 switch COD to prepaid. The TMS sends the payment link."""
+        return await self._write(
+            awb, "prepaid", "payment-mode", {"mode": "prepaid"}, matches_prepaid
+        )
+
+    async def confirm_rto(self, awb: str, reason: str) -> WriteResult:
+        """FR-4.2 confirm the return to origin."""
+        return await self._write(awb, "rto", "rto", {"reason": reason}, matches_rto)
+
+    async def opt_out(self, awb: str) -> WriteResult:
+        """FR-4.2 record the opt-out. Never message this shipment again."""
+        return await self._write(awb, "opt_out", "opt-out", {}, matches_opt_out)
 
     async def aclose(self) -> None:
         await self._http.aclose()
