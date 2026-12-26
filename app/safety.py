@@ -28,6 +28,7 @@ class Codes(StrEnum):
     """FR-10.4 stable refusal codes, identical in the timeline and the console."""
 
     PINCODE_INVALID = "PINCODE_INVALID"
+    PINCODE_UNSERVICEABLE = "PINCODE_UNSERVICEABLE"
     ADDRESS_INCOMPLETE = "ADDRESS_INCOMPLETE"
     DATE_OUT_OF_WINDOW = "DATE_OUT_OF_WINDOW"
     DATE_IS_SUNDAY = "DATE_IS_SUNDAY"
