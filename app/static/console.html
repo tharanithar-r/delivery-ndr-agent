@@ -26,6 +26,7 @@
   .pill.resolved { border-color:#bbf7d0; background:#f0fdf4; color:#15803d; }
   .pill.needs_human { border-color:#fed7aa; background:#fff7ed; color:#c2410c; }
   .pill.opted_out { border-color:#e5e7eb; background:#f3f4f6; color:#4b5563; }
+  .pill.refused { border-color:#fecaca; background:#fef2f2; color:#b91c1c; }
   #detail { overflow:auto; padding:16px 20px; }
   .meta { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
   .msg { max-width:78%; padding:8px 12px; border-radius:12px; margin:6px 0; }
@@ -127,18 +128,21 @@ async function select(id) {
   loadList();
 }
 
+let lastDetail = "";
+
 async function loadDetail() {
   if (!selected) return;
   const res = await fetch("/api/conversations/" + selected);
   if (!res.ok) return;
   const { conversation: c, messages, timeline } = await res.json();
 
-  $("detail").innerHTML = `
+  const html = `
     <div class="meta">
       <span class="awb">${c.awb}</span>
       <span class="pill ${c.status}">${c.status}</span>
       <span class="pill">${c.reason_code || "—"}</span>
       <span class="pill">${c.language || "?"}</span>
+      ${(timeline || []).filter((t) => t.event === "REFUSED").slice(-1).map((t) => `<span class="pill refused">${t.detail}</span>`).join("")}
       ${c.outcome ? `<span class="pill">${c.outcome}</span>` : ""}
     </div>
     ${renderTranscript(messages)}
@@ -150,9 +154,16 @@ async function loadDetail() {
       <button id="ops-send">Send</button>
     </div>
     <div class="tl">
-      <strong>Timeline</strong>
+      <strong>Shipment timeline</strong>
+      <span class="sub">every conversation on this AWB</span>
       <ul>${timeline.map((t) => `<li><code>${t.at}</code> ${t.event} ${escapeHtml(t.detail || "")}</li>`).join("")}</ul>
     </div>`;
+
+  if (html === lastDetail) return;
+  const draft = $("ops-text")?.value ?? "";
+  $("detail").innerHTML = html;
+  lastDetail = html;
+  if (draft) $("ops-text").value = draft;
 
   $("takeover")?.addEventListener("click", async () => {
     await fetch(`/api/conversations/${selected}/takeover`, { method: "POST" });
@@ -166,6 +177,7 @@ async function loadDetail() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),
     });
+    $("ops-text").value = "";
     loadDetail();
   });
 }

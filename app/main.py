@@ -7,19 +7,23 @@ NFR-10   a failed model call degrades to a holding message, it does not 500
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
 import time
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from .agent import Conversation, Proposal
-from .ingest import to_row
+from .agent import Conversation, Proposal, reminder
+from .ingest import poll_forever, to_row
 from .llm import LlmClient, LlmError
 from .orchestrator import opening_message, respond
 from .rules import ist_today
@@ -28,7 +32,30 @@ from .store import Store
 from .tms import TmsClient, TmsError, WriteResult
 from .vault import Vault
 
-app = FastAPI(title="Dellivery NDR rescue")
+load_dotenv()
+
+# FR-2.7 the poller and FR-3.8 the one reminder. Both were written and neither
+# was ever started; these are the knobs that run them.
+POLL_INTERVAL_SECONDS = float(os.environ.get("POLL_INTERVAL_SECONDS", 60))
+REMINDER_INTERVAL_SECONDS = float(os.environ.get("REMINDER_INTERVAL_SECONDS", 60))
+REMINDER_IDLE_SECONDS = float(os.environ.get("REMINDER_IDLE_SECONDS", 3600))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Start the background work with the server, and stop it cleanly."""
+    tasks = _start_background_work()
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+app = FastAPI(title="Dellivery NDR rescue", lifespan=lifespan)
 
 HOLDING_MESSAGE = "Thanks - our delivery team will call you shortly to sort this out."
 
@@ -36,6 +63,30 @@ _store: Store | None = None
 _llm: LlmClient | None = None
 _sessions: dict[str, Session] = {}
 _clients: dict[str, TmsClient] = {}
+_locks: dict[str, asyncio.Lock] = {}
+_last_turn: dict[str, tuple[str, float, dict]] = {}
+
+# A repeated POST inside this window is a retry, not a customer repeating
+# themselves. A person typing the same line again takes longer than this.
+DUPLICATE_WINDOW_SECONDS = 5.0
+
+
+def _lock_for(conversation_id: str) -> asyncio.Lock:
+    """One lock per conversation, so turns queue instead of interleaving."""
+    if conversation_id not in _locks:
+        _locks[conversation_id] = asyncio.Lock()
+    return _locks[conversation_id]
+
+
+def _replayed(conversation_id: str, text: str) -> dict | None:
+    """The reply to a message we already answered in the last few seconds."""
+    last = _last_turn.get(conversation_id)
+    if last is None:
+        return None
+    last_text, at, response = last
+    if last_text == text and time.time() - at < DUPLICATE_WINDOW_SECONDS:
+        return response
+    return None
 
 
 @dataclass
@@ -155,6 +206,71 @@ def eval_hooks_enabled() -> bool:
     return os.environ.get("EVAL_HOOKS_ENABLED", "").strip().lower() in {"1", "true", "yes"}
 
 
+# --- background work --------------------------------------------------------
+
+
+def _start_background_work() -> list[asyncio.Task]:
+    """FR-2.7 poll the NDR feed, FR-3.8 send the one reminder.
+
+    The poller needs a TMS key, so it only starts when one is configured -
+    the eval hooks carry their own key per request and never need this.
+    """
+    tasks: list[asyncio.Task] = []
+    key = os.environ.get("TMS_POLL_KEY") or os.environ.get("TMS_API_KEY")
+    if key:
+        tasks.append(
+            asyncio.create_task(
+                poll_forever(client_for(key), store(), interval=POLL_INTERVAL_SECONDS)
+            )
+        )
+    tasks.append(asyncio.create_task(reminder_forever()))
+    return tasks
+
+
+async def reminder_forever() -> None:
+    """FR-3.8 a quiet conversation gets one reminder, and no more."""
+    while True:
+        try:
+            send_due_reminders()
+        except Exception:
+            # a failed pass is logged, never fatal - the next pass retries it
+            print("reminder pass failed", flush=True)
+        await asyncio.sleep(REMINDER_INTERVAL_SECONDS)
+
+
+def send_due_reminders(now: float | None = None) -> int:
+    """Send the reminder for every conversation that has gone quiet.
+
+    Returns how many were sent. A conversation that already had its reminder,
+    opted out, or was taken over by the desk is skipped.
+    """
+    moment = time.time() if now is None else now
+    sent = 0
+    for row in store().conversations(status="open"):
+        if row.get("reminder_sent") or row.get("opted_out") or row.get("human_takeover"):
+            continue
+        history = store().messages(row["id"])
+        if not history:
+            continue
+        last_at = datetime.fromisoformat(history[-1]["at"]).timestamp()
+        if moment - last_at < REMINDER_IDLE_SECONDS:
+            continue
+        session = _session(row["id"])
+        if session is None:
+            continue
+        text = reminder(session.conversation)
+        if text is None:
+            continue
+        store().add_message(row["id"], "agent", text, language=session.conversation.language)
+        store().add_timeline(row["awb"], "REMINDER_SENT", row["id"])
+        store().update_conversation(
+            row["id"], reminder_sent=1, reminder_sent_at=datetime.now().astimezone().isoformat()
+        )
+        _persist(session)
+        sent += 1
+    return sent
+
+
 def _require_eval() -> None:
     if not eval_hooks_enabled():
         raise HTTPException(status_code=404, detail="eval hooks are disabled")
@@ -240,6 +356,19 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
     The TMS write is awaited before this returns, so a caller that reads the
     shipment immediately after sees it.
     """
+    # One turn at a time per conversation, and a retried POST is not a second
+    # turn: without both, two concurrent messages can interleave against the
+    # same pending proposal.
+    async with _lock_for(conversation_id):
+        replay = _replayed(conversation_id, body.text)
+        if replay is not None:
+            return replay
+        response = await _handle_turn(conversation_id, body)
+        _last_turn[conversation_id] = (body.text, time.time(), response)
+        return response
+
+
+async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
     _require_eval()
     session = _session(conversation_id)
     if session is None:
@@ -257,6 +386,12 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
     async def lookup(pincode: str):
         return await client.get_pincode(pincode)
 
+    async def lookup_address() -> dict:
+        # FR-6.1 the address is read straight from the TMS for a read-back and
+        # never enters a model prompt
+        shipment = await client.get_shipment(conversation.awb)
+        return shipment.get("address") or {}
+
     totals = llm().totals
     before = (totals["prompt_tokens"], totals["completion_tokens"], totals["cost_inr"])
 
@@ -269,6 +404,7 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
             today=ist_today(),
             now=time.time(),
             pincode_lookup=lookup,
+            address_lookup=lookup_address,
         )
     except LlmError:
         # NFR-10 degrade, don't crash the turn
@@ -279,6 +415,10 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
         return {"messages": [{"text": HOLDING_MESSAGE}]}
 
     _record_usage(conversation_id, before)
+    if turn.refusal is not None:
+        # FR-10.4 the stable code the router returned, in the timeline the
+        # console reads - the console has no other way to show it
+        store().add_timeline(conversation.awb, "REFUSED", str(turn.refusal))
     replies = list(turn.replies)
 
     if turn.write is not None:
@@ -288,6 +428,7 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
         except (TmsError, ValueError) as exc:
             # FR-4.5 never report a failed write as success
             conversation.needs_human = True
+            conversation.status = "needs_human"
             store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
             replies = [HOLDING_MESSAGE]
         else:
@@ -298,7 +439,11 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
                 f"{outcome} {result.idempotency_key[:12]}",
             )
             if result.status == "conflict":
+                # another conversation already booked this shipment: nothing was
+                # written here, so this conversation is not resolved either
                 conversation.needs_human = True
+                conversation.status = "needs_human"
+                conversation.outcome = None
                 store().add_timeline(
                     conversation.awb, "REATTEMPT_CONFLICT", result.idempotency_key[:12]
                 )
@@ -368,7 +513,9 @@ def take_over(conversation_id: str) -> dict:
     row = store().conversation(conversation_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown conversation")
-    store().update_conversation(conversation_id, human_takeover=1, needs_human=1)
+    store().update_conversation(
+        conversation_id, human_takeover=1, needs_human=1, status="needs_human"
+    )
     store().add_timeline(row["awb"], "HUMAN_TAKEOVER", conversation_id)
     return {"conversation": _public(store().conversation(conversation_id))}
 
@@ -379,7 +526,9 @@ def ops_reply(conversation_id: str, body: NewMessage) -> dict:
     row = store().conversation(conversation_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown conversation")
-    store().update_conversation(conversation_id, human_takeover=1, needs_human=1)
+    store().update_conversation(
+        conversation_id, human_takeover=1, needs_human=1, status="needs_human"
+    )
     store().add_message(conversation_id, "ops", body.text, language=row.get("language"))
     store().add_timeline(row["awb"], "OPS_REPLY", conversation_id)
     return {"messages": store().messages(conversation_id)}

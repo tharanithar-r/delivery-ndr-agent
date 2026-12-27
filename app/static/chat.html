@@ -39,12 +39,18 @@
 const $ = (id) => document.getElementById(id);
 let current = new URLSearchParams(location.search).get("id") || null;
 
+let lastList = "";
+
 async function loadList() {
   const res = await fetch("/api/conversations");
   const { conversations } = await res.json();
-  $("pick").innerHTML = conversations.map((c) =>
+  const html = conversations.map((c) =>
     `<option value="${c.id}" ${c.id === current ? "selected" : ""}>${c.awb} — ${c.status}</option>`
   ).join("") || "<option value=''>no conversations</option>";
+  if (html !== lastList) {
+    $("pick").innerHTML = html;
+    lastList = html;
+  }
   if (!current && conversations.length) current = conversations[0].id;
 }
 
@@ -66,12 +72,20 @@ $("compose").addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = $("text").value.trim();
   if (!text || !current) return;
-  $("text").value = "";
-  await fetch(`/api/eval/conversations/${current}/messages`, {
+  const res = await fetch(`/api/eval/conversations/${current}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
   });
+  if (!res.ok) {
+    const detail = await res.text();
+    $("thread").insertAdjacentHTML(
+      "beforeend",
+      `<p class="hint">not sent — ${escapeHtml(detail.slice(0, 160))}</p>`
+    );
+    return;
+  }
+  $("text").value = "";
   loadThread();
 });
 
@@ -80,7 +94,7 @@ function escapeHtml(s) {
 }
 
 (async () => { await loadList(); await loadThread(); })();
-setInterval(loadThread, 3000);
+setInterval(() => { loadList(); loadThread(); }, 3000);
 </script>
 </body>
 </html>

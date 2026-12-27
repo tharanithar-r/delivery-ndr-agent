@@ -89,7 +89,8 @@ def test_a_sunday_reattempt_is_refused_and_an_alternative_offered():
 
     assert turn.refusal is Codes.DATE_IS_SUNDAY
     assert conv.proposal is None
-    assert "2026-12-28" in turn.replies[0]
+    assert "27 Dec" in turn.replies[0], "the refused day is named"
+    assert "28 Dec" in turn.replies[0], "and the alternative is offered"
 
 
 def test_a_reattempt_beyond_the_window_is_refused():
@@ -425,3 +426,37 @@ def test_the_draft_is_cleared_once_a_proposal_is_made():
         now=0.0,
     )
     assert conv.draft == {}
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("near SBI ATM", "SBI ATM"),
+        ("Reliance Fresh ke paas", "Reliance Fresh"),
+        ("SBI ATM ke pass", "SBI ATM"),
+        ("Government school அருகில்", "Government school"),
+        ("Hanuman temple", "Hanuman temple"),
+    ],
+)
+def test_the_landmark_drops_the_relational_words(raw, want):
+    decision = parse_decision('{"intent": "address_update", "landmark": "' + raw + '"}')
+    assert decision.landmark == want
+
+
+@pytest.mark.parametrize(
+    ("raw_line1", "want"),
+    [
+        (
+            "Flat 302, Shanti Apartments, Sector 21, near SBI ATM",
+            "Flat 302, Shanti Apartments, Sector 21",
+        ),
+        ("12 MG Road, SBI ATM ke paas", "12 MG Road"),
+        ("12 MG Road, Pune", "12 MG Road, Pune"),
+        ("near SBI ATM", "near SBI ATM"),
+    ],
+)
+def test_the_landmark_clause_is_not_repeated_inside_the_street_line(raw_line1, want):
+    decision = parse_decision(
+        '{"intent": "address_update", "landmark": "SBI ATM", "line1": "' + raw_line1 + '"}'
+    )
+    assert decision.line1 == want

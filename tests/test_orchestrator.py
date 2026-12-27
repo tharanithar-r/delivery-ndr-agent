@@ -71,13 +71,31 @@ async def test_a_promise_in_the_draft_is_replaced_before_it_leaves():
 
 @pytest.mark.anyio
 async def test_a_clean_reply_passes_through_untouched():
+    # off-topic and discount are the model's to answer - nothing is decided
+    calls: list = []
+    llm = make_llm(
+        {"intent": "off_topic", "reply": "Main sirf delivery mein madad kar sakta hoon."},
+        calls,
+    )
+    conversation = Conversation(id="C1", awb="AWB1")
+
+    turn = await respond(
+        conversation, "tumhara fav colour kya hai", llm=llm, context=CONTEXT, today=TODAY, now=0.0
+    )
+
+    assert turn.replies == ["Main sirf delivery mein madad kar sakta hoon."]
+
+
+@pytest.mark.anyio
+async def test_a_proposal_speaks_in_the_servers_words_not_the_models():
+    # the model never saw the validator, so it does not get to confirm anything
     calls: list = []
     llm = make_llm(
         {
             "intent": "reattempt",
             "day_offset": 1,
             "slot": "morning",
-            "reply": "Kal subah theek hai?",
+            "reply": "Done! Booked for tomorrow morning.",
         },
         calls,
     )
@@ -87,7 +105,8 @@ async def test_a_clean_reply_passes_through_untouched():
         conversation, "kal subah bhej do", llm=llm, context=CONTEXT, today=TODAY, now=0.0
     )
 
-    assert turn.replies == ["Kal subah theek hai?"]
+    assert turn.replies == ["I can book 29 Dec, morning. Shall I confirm?"]
+    assert turn.write is None
     assert conversation.proposal.outcome == "reattempt"
 
 
@@ -126,3 +145,49 @@ async def test_an_address_update_asks_the_pincode_endpoint():
     assert seen == ["560038"]
     assert conversation.proposal.outcome == "address_update"
     assert turn.refusal is None
+
+
+@pytest.mark.anyio
+async def test_an_address_query_is_answered_from_the_records_not_the_model():
+    # FR-6.1 the address never reaches the model, so server code answers it
+    calls: list = []
+    llm = make_llm({"intent": "address_query", "reply": ""}, calls)
+
+    async def address_lookup():
+        return {"line1": "108, Civil Lines", "city": "Mumbai", "pincode": "400013"}
+
+    conversation = Conversation(id="C1", awb="AWB1")
+    turn = await respond(
+        conversation,
+        "what is the address",
+        llm=llm,
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+        address_lookup=address_lookup,
+    )
+
+    assert "108, Civil Lines" in turn.replies[0]
+    assert "400013" in turn.replies[0]
+    assert turn.write is None
+    prompt = calls[0].content.decode()
+    assert "Civil Lines" not in prompt, "the address must not be in the prompt"
+
+
+@pytest.mark.anyio
+async def test_an_address_query_without_a_record_offers_to_update_it():
+    llm = make_llm({"intent": "address_query", "reply": ""}, [])
+    conversation = Conversation(id="C1", awb="AWB1")
+
+    turn = await respond(
+        conversation,
+        "what is the address",
+        llm=llm,
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+        address_lookup=None,
+    )
+
+    assert "update" in turn.replies[0].lower()
+    assert turn.write is None

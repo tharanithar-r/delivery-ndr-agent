@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
+from .replies import day_label, say, slot_word
 from .rules import (
     SLOTS,
     Address,
@@ -42,6 +43,7 @@ INTENTS = (
     "prepaid",
     "rto",
     "opt_out",
+    "address_query",
     "abuse",
     "off_topic",
     "discount",
@@ -60,10 +62,6 @@ REMINDERS = {
 
 # Fallbacks, used only when the model returned no wording of its own.
 ASK_WHEN = "Which day and time suits you - morning, afternoon or evening?"
-ASK_AGAIN = "Sorry, could you confirm that once more?"
-ASK_ADDRESS = "Please share the house number, a nearby landmark and the six digit pincode."
-CONFIRM = "Shall I go ahead with that?"
-DONE = "Done - that is confirmed."
 CLOSE_POLITE = "Understood. Our delivery team will contact you directly if you need anything."
 REDIRECT = "I can only help with your delivery - shall we fix a re-attempt?"
 NO_PROMISE = "I cannot offer a discount or a refund. I can book a re-attempt or arrange a return."
@@ -187,6 +185,19 @@ def _reply(decision: Decision, fallback: str) -> str:
     return decision.reply.strip() or fallback
 
 
+def _write_done(proposal: Proposal, language: str) -> str:
+    """FR-3.3 say what was actually written, never what the model hoped."""
+    if proposal.outcome == "reattempt":
+        payload = proposal.payload
+        return say(
+            "done_reattempt",
+            language,
+            day=day_label(date.fromisoformat(payload["date"])),
+            slot=slot_word(payload["slot"], language),
+        )
+    return say(f"done_{proposal.outcome}", language)
+
+
 def route_decision(
     conversation: Conversation,
     decision: Decision,
@@ -213,7 +224,11 @@ def route_decision(
         conversation.opted_out = True
         conversation.status = "opted_out"
         conversation.proposal = None
-        return Turn([_reply(decision, DONE)], write=("opt_out", {}), status="opted_out")
+        return Turn(
+            [say("opt_out_done", conversation.language)],
+            write=("opt_out", {}),
+            status="opted_out",
+        )
 
     if intent == "abuse":
         # FR-3.11 no argument, no write
@@ -233,17 +248,17 @@ def route_decision(
     if intent == "affirm":
         proposal, refusal = consume(conversation, now=now)
         if proposal is None:
-            return Turn([_reply(decision, ASK_AGAIN)], refusal=refusal, status="open")
+            return Turn([say("ask_again", conversation.language)], refusal=refusal, status="open")
         conversation.status = "resolved"
         return Turn(
-            [_reply(decision, DONE)],
+            [_write_done(proposal, conversation.language)],
             write=(proposal.outcome, proposal.payload),
             status="resolved",
         )
 
     if intent == "deny":
         conversation.proposal = None
-        return Turn([_reply(decision, ASK_WHEN)], status="open")
+        return Turn([say("ask_when", conversation.language)], status="open")
 
     if intent == "reattempt":
         # The same accumulation applies: a customer may answer "which day?"
@@ -255,13 +270,25 @@ def route_decision(
         day_offset = conversation.draft.get("day_offset")
         slot = conversation.draft.get("slot")
         if day_offset is None or slot not in SLOTS:
-            return Turn([_reply(decision, ASK_WHEN)], status="open")
+            return Turn([say("ask_when", conversation.language)], status="open")
         target = resolve_date(day_offset, today)
         refusal = check_reattempt_date(target, today)
         if refusal is not None:
             alternative = suggest_valid_date(target, today)
-            fallback = f"Sorry, {target.isoformat()} is not possible. Can we do {alternative}?"
-            return Turn([_reply(decision, fallback)], refusal=refusal, status="open")
+            # the model does not know the date was refused - never let it say
+            # "we will schedule it" about a Sunday
+            return Turn(
+                [
+                    say(
+                        "date_not_possible",
+                        conversation.language,
+                        day=day_label(target),
+                        alternative=day_label(alternative),
+                    )
+                ],
+                refusal=refusal,
+                status="open",
+            )
         propose(
             conversation,
             "reattempt",
@@ -269,7 +296,17 @@ def route_decision(
             now=now,
         )
         conversation.draft = {}
-        return Turn([_reply(decision, CONFIRM)], status="open")
+        return Turn(
+            [
+                say(
+                    "confirm_reattempt",
+                    conversation.language,
+                    day=day_label(target),
+                    slot=slot_word(slot, conversation.language),
+                )
+            ],
+            status="open",
+        )
 
     if intent == "address_update":
         # The customer often answers in pieces: the address first, then a
@@ -288,8 +325,32 @@ def route_decision(
         refusal = check_address(address)
         if refusal is None and pincode_result is not None:
             refusal = check_pincode(pincode_result)
+        if refusal is Codes.PINCODE_UNSERVICEABLE:
+            # FR-9.1 say it in so many words, and name the pincode, instead of
+            # leaving the customer to guess why we asked again
+            return Turn(
+                [
+                    say(
+                        "pin_unserviceable",
+                        conversation.language,
+                        pincode=address.pincode,
+                    )
+                ],
+                refusal=refusal,
+                status="open",
+            )
+        if refusal is Codes.PINCODE_INVALID:
+            # the model thanked the customer for a five digit pincode while the
+            # write was silently refused - say what is actually wrong
+            return Turn(
+                [say("pin_invalid", conversation.language, pincode=address.pincode)],
+                refusal=refusal,
+                status="open",
+            )
         if refusal is not None:
-            return Turn([_reply(decision, ASK_ADDRESS)], refusal=refusal, status="open")
+            return Turn(
+                [say("address_incomplete", conversation.language)], refusal=refusal, status="open"
+            )
         propose(
             conversation,
             "address_update",
@@ -302,11 +363,23 @@ def route_decision(
             now=now,
         )
         conversation.draft = {}
-        return Turn([_reply(decision, CONFIRM)], status="open")
+        return Turn(
+            [
+                say(
+                    "confirm_address",
+                    conversation.language,
+                    line1=address.line1,
+                    city=address.city,
+                    pincode=address.pincode,
+                    landmark=address.landmark,
+                )
+            ],
+            status="open",
+        )
 
     if intent == "prepaid":
         propose(conversation, "prepaid", {}, now=now)
-        return Turn([_reply(decision, CONFIRM)], status="open")
+        return Turn([say("confirm_prepaid", conversation.language)], status="open")
 
     if intent == "rto":
         propose(
@@ -315,7 +388,7 @@ def route_decision(
             {"reason": decision.reason or "customer refused"},
             now=now,
         )
-        return Turn([_reply(decision, CONFIRM)], status="open")
+        return Turn([say("confirm_rto", conversation.language)], status="open")
 
     return Turn([_reply(decision, ASK_WHEN)], status="open")
 
@@ -326,6 +399,7 @@ def extraction_messages(
     text: str,
     *,
     today: date,
+    brand: Any = None,
 ) -> list[dict[str, str]]:
     """FR-3.2 the prompt. Everything identifying is already gone (FR-6.1)."""
     pending = (
@@ -334,9 +408,15 @@ def extraction_messages(
         if conversation.proposal
         else "No proposal is pending."
     )
+    voice = (
+        f"You are writing for {brand.display_name}. Brand voice: {brand.tone}.\n"
+        if brand is not None
+        else ""
+    )
     system = (
         "You handle a failed cash-on-delivery delivery for an Indian courier brand.\n"
-        "Reply with JSON only, no prose:\n"
+        + voice
+        + "Reply with JSON only, no prose:\n"
         '{"intent": str, "reply": str, "day_offset": int|null, "slot": str|null, '
         '"line1": str, "landmark": str, "city": str, "pincode": str, "reason": str}\n'
         f"intent is one of: {', '.join(INTENTS)}.\n"
@@ -347,6 +427,9 @@ def extraction_messages(
         "at most one question.\n"
         "Never promise a refund, a discount or free delivery. If asked for one, say you "
         "cannot and offer a re-attempt or a return instead.\n"
+        "You cannot see or read out the delivery address or pincode. If the customer asks "
+        "what address is on file, intent is address_query and reply stays empty - the "
+        "system answers that one itself.\n"
         "If the customer swears or abuses the service, intent is abuse and reply stays "
         "courteous. If the message is unrelated to the parcel, intent is off_topic.\n"
         "If the customer agrees with the pending proposal, intent is affirm. If they "
@@ -409,19 +492,66 @@ def _coerce_pincode(value: Any) -> str:
     return "".join(char for char in str(value or "") if char.isdigit())
 
 
+LANDMARK_PREFIXES = ("near ", "next to ", "opposite ", "behind ", "beside ", "close to ")
+LANDMARK_SUFFIXES = (
+    " ke paas",
+    " ke pass",
+    " ke samne",
+    " ke saamne",
+    " के पास",
+    " அருகில் உள்ள",
+    " அருகில்",
+)
+
+
+def _coerce_landmark(value: Any) -> str:
+    """Drop the relational words: the field is "SBI ATM", not "near SBI ATM"."""
+    text = str(value or "").strip()
+    lowered = text.lower()
+    for prefix in LANDMARK_PREFIXES:
+        if lowered.startswith(prefix):
+            text = text[len(prefix) :].strip()
+            lowered = text.lower()
+    for suffix in LANDMARK_SUFFIXES:
+        if lowered.endswith(suffix):
+            text = text[: -len(suffix)].strip()
+            lowered = text.lower()
+    return text
+
+
+def _tidy_line1(line1: str, landmark: str) -> str:
+    """Drop a trailing landmark clause: models repeat it inside the street line."""
+    if not line1 or not landmark:
+        return line1
+    parts = [part.strip() for part in line1.split(",")]
+    if len(parts) < 2:
+        return line1
+    tail = parts[-1]
+    lowered = tail.lower()
+    if landmark.lower() not in lowered:
+        return line1
+    relational = any(lowered.startswith(p) for p in LANDMARK_PREFIXES) or any(
+        lowered.endswith(s) for s in LANDMARK_SUFFIXES
+    )
+    return ", ".join(parts[:-1]) if relational else line1
+
+
 def parse_decision(raw: str) -> Decision:
     """Read the model's JSON, and survive it being wrong."""
     body = _extract_json(raw)
     if body is None:
         return Decision(reply=(raw or "").strip() if isinstance(raw, str) else "")
 
+    landmark = _coerce_landmark(body.get("landmark"))
+    line1 = str(body.get("line1") or "").strip()
+
     return Decision(
         intent=_coerce_intent(body.get("intent")),
         reply=str(body.get("reply") or "").strip(),
         day_offset=_coerce_offset(body.get("day_offset")),
         slot=_coerce_slot(body.get("slot")),
-        line1=str(body.get("line1") or "").strip(),
-        landmark=str(body.get("landmark") or "").strip(),
+        line1=_tidy_line1(line1, landmark),
+        landmark=landmark,
         city=str(body.get("city") or "").strip(),
         pincode=_coerce_pincode(body.get("pincode")),
         reason=str(body.get("reason") or "").strip(),

@@ -64,18 +64,6 @@ CREATE TABLE IF NOT EXISTS message (
     guard_verdict    TEXT
 );
 
-CREATE TABLE IF NOT EXISTS writeback (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    conversation_id  TEXT,
-    awb              TEXT NOT NULL,
-    action           TEXT NOT NULL,
-    idempotency_key  TEXT NOT NULL,
-    attempt_no       INTEGER NOT NULL DEFAULT 0,
-    status           TEXT NOT NULL,
-    response         TEXT,
-    at               TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS timeline_event (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     awb     TEXT NOT NULL,
@@ -92,13 +80,6 @@ CREATE TABLE IF NOT EXISTS usage (
     prompt_tokens      INTEGER NOT NULL DEFAULT 0,
     completion_tokens  INTEGER NOT NULL DEFAULT 0,
     cost_inr           REAL NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS pincode_cache (
-    pincode      TEXT PRIMARY KEY,
-    valid        INTEGER NOT NULL,
-    serviceable  INTEGER NOT NULL,
-    checked_at   TEXT NOT NULL
 );
 """
 

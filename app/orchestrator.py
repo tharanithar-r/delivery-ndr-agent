@@ -22,9 +22,14 @@ from .agent import (
     parse_decision,
     route_decision,
 )
+from .brands import Brand, config_for
 from .llm import LlmClient
-from .safety import guard_outbound, is_stop
+from .safety import Codes, guard_outbound, is_stop
 from .tms import PincodeResult
+
+# FR-8.1 a brand can refuse an action, but never a STOP: opting out is a legal
+# right, not a brand preference.
+ALWAYS_ALLOWED = frozenset({"opt_out"})
 
 PincodeLookup = Callable[[str], Awaitable[PincodeResult]]
 
@@ -103,8 +108,29 @@ OPENINGS: dict[str, dict[str, str]] = {
 
 def opening_message(conversation: Conversation, context: dict[str, Any]) -> str:
     """FR-3.1 name the failure in the customer's language and ask one question."""
+    brand = config_for(context.get("brand"))
+    language = (
+        conversation.language if brand.speaks(conversation.language) else brand.primary_language
+    )
     by_language = OPENINGS.get(context.get("reason_code", ""), OPENINGS["CUSTOMER_NOT_REACHABLE"])
-    return by_language.get(conversation.language) or by_language["en"]
+    return by_language.get(language) or by_language["en"]
+
+
+def _enforce_brand(brand: Brand, turn: Turn) -> Turn:
+    """FR-8.1 a brand that does not allow an action never gets that write."""
+    if turn.write is None:
+        return turn
+    action = turn.write[0]
+    if action in ALWAYS_ALLOWED or brand.allows(action):
+        return turn
+    return Turn(
+        [
+            f"I'm afraid {brand.display_name} cannot offer that on this order. "
+            "I can arrange another delivery attempt or a return instead."
+        ],
+        refusal=Codes.ACTION_NOT_ALLOWED,
+        status="open",
+    )
 
 
 async def respond(
@@ -116,6 +142,7 @@ async def respond(
     today: date,
     now: float,
     pincode_lookup: PincodeLookup | None = None,
+    address_lookup: Callable[[], Awaitable[dict[str, Any]]] | None = None,
 ) -> Turn:
     """Handle one customer message and return what to say and what to write.
 
@@ -133,9 +160,26 @@ async def respond(
             decision=stop_decision,
         )
 
-    messages = extraction_messages(context, conversation, text, today=today)
+    brand = config_for(context.get("brand"))
+    messages = extraction_messages(context, conversation, text, today=today, brand=brand)
     result = await llm.complete(messages, json_mode=True)
     decision = parse_decision(result.text)
+
+    if decision.intent == "address_query":
+        # FR-6.1 the address never goes to the model, so the answer is composed
+        # here from the TMS record instead of being written by the model.
+        address = await address_lookup() if address_lookup else None
+        if address:
+            reply = (
+                f"The address we have for this parcel is {address.get('line1')}, "
+                f"{address.get('city')} {address.get('pincode')}. Is that correct?"
+            )
+        else:
+            reply = (
+                "I cannot read the address back here, but I can update it - could you "
+                "share the house number, a landmark and the pincode?"
+            )
+        return _apply_guard(replace(Turn([reply], status="open"), decision=decision))
 
     pincode_result = None
     if decision.intent == "address_update" and pincode_lookup:
@@ -151,4 +195,4 @@ async def respond(
         now=now,
         pincode_result=pincode_result,
     )
-    return _apply_guard(replace(turn, decision=decision))
+    return _apply_guard(replace(_enforce_brand(brand, turn), decision=decision))

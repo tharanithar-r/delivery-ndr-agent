@@ -40,6 +40,7 @@ class Codes(StrEnum):
     REATTEMPT_CONFLICT = "REATTEMPT_CONFLICT"
     MESSAGE_TOO_LONG = "MESSAGE_TOO_LONG"
     PII_ECHOED = "PII_ECHOED"
+    ACTION_NOT_ALLOWED = "ACTION_NOT_ALLOWED"
 
 
 def mask(text: str, extra: Iterable[str] = ()) -> str:
@@ -135,6 +136,10 @@ OPT_OUT_PHRASES = (
     "mat bhejo",
     "मत भेजो",
     "भेजना बंद",
+    "அனுப்ப வேண்டாம்",
+    "அனுப்பாதீர்கள்",
+    "தொடர்பு வேண்டாம்",
+    "மெசேஜ் வேண்டாம்",
 )
 
 
