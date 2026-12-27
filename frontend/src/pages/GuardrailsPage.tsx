@@ -113,7 +113,7 @@ export function GuardrailsPage() {
         is enforced is named so it can be checked directly.
       </Typography>
 
-      <Box sx={{ mt: 2.5, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+      <Box sx={{ mt: 2.5, border: '1px solid', borderColor: 'divider', borderRadius: 2, bgcolor: 'background.paper' }}>
         <Box
           sx={{
             display: { xs: 'none', md: 'grid' },

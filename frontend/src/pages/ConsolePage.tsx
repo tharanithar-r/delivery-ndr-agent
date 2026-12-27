@@ -1,10 +1,7 @@
 import FilterListIcon from '@mui/icons-material/FilterList'
 import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
-import Divider from '@mui/material/Divider'
-import FormControl from '@mui/material/FormControl'
 import IconButton from '@mui/material/IconButton'
-import InputLabel from '@mui/material/InputLabel'
 import MenuItem from '@mui/material/MenuItem'
 import Popover from '@mui/material/Popover'
 import Select from '@mui/material/Select'
@@ -14,7 +11,7 @@ import TextField from '@mui/material/TextField'
 import Typography from '@mui/material/Typography'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import { api, type Conversation, type Filters, type Metrics } from '../api'
+import { api, type Conversation, type Filters } from '../api'
 import { MessageBubble } from '../components/MessageBubble'
 import { StatusChip } from '../components/StatusChip'
 import { usePolling } from '../hooks/usePolling'
@@ -27,16 +24,10 @@ const REASONS = [
   'CUSTOMER_REFUSED',
   'COD_NOT_READY',
 ]
+const STATUSES = ['open', 'needs_human', 'resolved', 'opted_out']
 const OUTCOMES = ['reattempt', 'address_update', 'prepaid', 'rto', 'opt_out']
 const LANGUAGES = ['en', 'hi', 'hinglish', 'ta', 'tanglish']
 const FILTER_KEYS = ['status', 'reason_code', 'outcome', 'language', 'brand', 'q'] as const
-
-function duration(seconds: number | null): string {
-  if (seconds === null || seconds === undefined) return ''
-  if (seconds < 90) return `${Math.round(seconds)}s`
-  if (seconds < 5400) return `${Math.round(seconds / 60)}m`
-  return `${(seconds / 3600).toFixed(1)}h`
-}
 
 function readFilters(): Filters {
   const params = new URLSearchParams(window.location.search)
@@ -49,27 +40,50 @@ function readFilters(): Filters {
 }
 
 /** The numbers, in one quiet line. Nulls are dropped rather than shown as a dash. */
-function MetricsLine({ metrics }: { metrics: Metrics | null }) {
-  if (!metrics) return <Skeleton variant="text" width={240} height={16} />
+/**
+ * One filter dropdown. An empty value shows "Any" through `displayEmpty` and
+ * `renderValue`, the placeholder pattern the MUI Select docs use - the label
+ * then floats up as usual instead of sitting inside the box mis-aligned.
+ */
+function FilterSelect({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string
+  value: string
+  options: [string, string][]
+  onChange: (value: string) => void
+}) {
+  const labelOf = (selected: string) =>
+    (options.find(([option]) => option === selected) ?? [selected, selected])[1]
+  const any = `Any ${label.toLowerCase()}`
 
-  const parts = [
-    `${metrics.contacted} contacted`,
-    `${metrics.resolved} resolved`,
-    `${metrics.rescued_pct}% rescued`,
-    metrics.median_time_to_resolve_s === null
-      ? null
-      : `median ${duration(metrics.median_time_to_resolve_s)}`,
-    `₹${metrics.cost_inr.toFixed(2)} spent`,
-    metrics.cost_per_rescue_inr === null
-      ? null
-      : `₹${metrics.cost_per_rescue_inr.toFixed(2)} per rescue`,
-  ].filter(Boolean)
-
-  // wraps instead of running off a 390px screen
   return (
-    <Typography sx={{ fontSize: 12, color: 'text.secondary', lineHeight: 1.7 }}>
-      {parts.join('  ·  ')}
-    </Typography>
+    <Select
+      displayEmpty
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+      inputProps={{ 'aria-label': label }}
+      renderValue={(selected) =>
+        selected ? (
+          labelOf(String(selected))
+        ) : (
+          <Box component="span" sx={{ color: 'text.disabled' }}>
+            {any}
+          </Box>
+        )
+      }
+      sx={{ width: '100%' }}
+    >
+      <MenuItem value="">{any}</MenuItem>
+      {options.map(([optionValue, optionLabel]) => (
+        <MenuItem key={optionValue} value={optionValue}>
+          {optionLabel}
+        </MenuItem>
+      ))}
+    </Select>
   )
 }
 
@@ -126,16 +140,47 @@ function Row({
   )
 }
 
+const LANGUAGE_NAMES: Record<string, string> = {
+  en: 'English',
+  hi: 'Hindi',
+  hinglish: 'Hinglish',
+  ta: 'Tamil',
+  tanglish: 'Tanglish',
+}
+
+const OUTCOME_NAMES: Record<string, string> = {
+  reattempt: 'Re-attempt',
+  address_update: 'Address update',
+  prepaid: 'Prepaid',
+  rto: 'Return to origin',
+  opt_out: 'Opted out',
+}
+
+function sentence(value: string | null | undefined): string {
+  if (!value) return '—'
+  const text = value.replaceAll('_', ' ').toLowerCase()
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
 function Meta({ label, value }: { label: string; value: string }) {
   return (
-    <Box component="span" sx={{ whiteSpace: 'nowrap' }}>
-      <Box component="span" sx={{ color: 'text.secondary', opacity: 0.75 }}>
-        {label}{' '}
-      </Box>
-      <Box component="span" sx={{ color: 'text.primary' }}>
+    <Stack direction="row" spacing={0.75} sx={{ alignItems: 'baseline', whiteSpace: 'nowrap' }}>
+      <Typography
+        component="span"
+        sx={{
+          fontSize: 10.5,
+          fontWeight: 700,
+          letterSpacing: '0.04em',
+          textTransform: 'uppercase',
+          color: 'text.disabled',
+        }}
+      >
+        {label}
+      </Typography>
+      <Typography component="span" sx={{ fontSize: 12.5, fontWeight: 500 }}>
         {value}
-      </Box>
-    </Box>
+      </Typography>
+    </Stack>
   )
 }
 
@@ -222,7 +267,7 @@ function Detail({
       <Stack
         direction="row"
         spacing={1}
-        sx={{ px: 2, py: 1.25, alignItems: 'flex-start', borderBottom: '1px solid', borderColor: 'divider' }}
+        sx={{ px: 2, py: 1, alignItems: 'center', borderBottom: '1px solid', borderColor: 'divider' }}
       >
         <Button
           onClick={onBack}
@@ -233,7 +278,9 @@ function Detail({
         </Button>
         <Box sx={{ minWidth: 0 }}>
           <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center' }}>
-            <Typography sx={{ fontFamily: monoFont, fontSize: 13, fontWeight: 600 }}>
+            <Typography
+              sx={{ fontFamily: monoFont, fontSize: 13.5, fontWeight: 700, color: 'primary.main' }}
+            >
               {conversation.awb}
             </Typography>
             <StatusChip status={conversation.status} />
@@ -241,22 +288,25 @@ function Detail({
               <Typography sx={{ fontSize: 11, color: 'warning.main' }}>reconnecting</Typography>
             )}
           </Stack>
-          <Stack direction="row" spacing={1.5} sx={{ mt: 0.25, flexWrap: 'wrap', rowGap: 0.25 }}>
-            <Typography sx={{ fontSize: 12 }}>
-              <Meta label="brand" value={conversation.brand ?? '—'} />
-            </Typography>
-            <Typography sx={{ fontSize: 12 }}>
-              <Meta label="language" value={conversation.language ?? '—'} />
-            </Typography>
-            <Typography sx={{ fontSize: 12 }}>
-              <Meta
-                label="reason"
-                value={conversation.reason_code?.replaceAll('_', ' ').toLowerCase() ?? '—'}
-              />
-            </Typography>
-            <Typography sx={{ fontSize: 12 }}>
-              <Meta label="outcome" value={conversation.outcome ?? '—'} />
-            </Typography>
+          <Stack direction="row" spacing={2} sx={{ mt: 0.5, flexWrap: 'wrap', rowGap: 0.5 }}>
+            <Meta label="Brand" value={conversation.brand ?? '—'} />
+            <Meta
+              label="Language"
+              value={
+                conversation.language
+                  ? (LANGUAGE_NAMES[conversation.language] ?? conversation.language)
+                  : '—'
+              }
+            />
+            <Meta label="Reason" value={sentence(conversation.reason_code)} />
+            <Meta
+              label="Outcome"
+              value={
+                conversation.outcome
+                  ? (OUTCOME_NAMES[conversation.outcome] ?? sentence(conversation.outcome))
+                  : '—'
+              }
+            />
           </Stack>
         </Box>
         <Box sx={{ flex: 1 }} />
@@ -268,21 +318,19 @@ function Detail({
         {conversation.opted_out !== 1 &&
           (conversation.human_takeover === 1 || Boolean(conversation.handoff_reason)) && (
           <Button
-            variant="outlined"
-            color="inherit"
+            variant="contained"
             onClick={releaseToAgent}
-            sx={{ borderColor: 'divider', flex: 'none' }}
+            sx={{ flex: 'none', minHeight: 40, px: 2.5, fontSize: 13.5 }}
           >
             Return to agent
           </Button>
         )}
         {conversation.opted_out !== 1 && !conversation.human_takeover && (
           <Button
-            variant="outlined"
-            color="inherit"
+            variant="contained"
             onClick={takeOver}
             disabled={takingOver}
-            sx={{ borderColor: 'divider', flex: 'none' }}
+            sx={{ flex: 'none', minHeight: 40, px: 2.5, fontSize: 13.5 }}
           >
             {takingOver ? 'Taking over…' : 'Take over'}
           </Button>
@@ -305,16 +353,25 @@ function Detail({
               ))
             )}
           </Stack>
+        </Box>
+      </Box>
 
-          <Divider sx={{ mt: 2.5, mb: 1.5 }} />
-
+      <Box sx={{ borderTop: '1px solid', borderColor: 'divider', flex: 'none', bgcolor: tokens.pane }}>
+        <Box sx={{ maxWidth: 760, mx: 'auto', px: 2, py: 1.25 }}>
           <Typography sx={{ fontSize: 11.5, fontWeight: 500, color: 'text.disabled', mb: 0.75 }}>
             Activity
           </Typography>
-          <Stack spacing={0.5}>
+          <Stack spacing={0.5} sx={{ maxHeight: 108, overflowY: 'auto' }}>
             {timeline.map((event, index) => (
-              <Stack key={`${event.at}-${index}`} direction="row" spacing={1.5} sx={{ alignItems: 'baseline' }}>
-                <Typography sx={{ fontFamily: monoFont, fontSize: 11, color: 'text.disabled', flex: 'none' }}>
+              <Stack
+                key={`${event.at}-${index}`}
+                direction="row"
+                spacing={1.5}
+                sx={{ alignItems: 'baseline' }}
+              >
+                <Typography
+                  sx={{ fontFamily: monoFont, fontSize: 11, color: 'text.disabled', flex: 'none' }}
+                >
                   {event.at.slice(11, 19)}
                 </Typography>
                 <Typography sx={{ fontSize: 11.5, fontWeight: 500 }} noWrap>
@@ -338,7 +395,7 @@ function Detail({
         </Typography>
       )}
 
-      <Box sx={{ borderTop: '1px solid', borderColor: 'divider' }}>
+      <Box sx={{ borderTop: '1px solid', borderColor: 'divider', bgcolor: 'background.paper' }}>
         {conversation.opted_out === 1 ? (
           <Typography sx={{ px: 2, py: 1.5, fontSize: 12, color: 'text.secondary' }}>
             This customer opted out — no messages can be sent on this thread.
@@ -360,8 +417,14 @@ function Detail({
                 void send()
               }
             }}
+            sx={{ '& .MuiOutlinedInput-input': { py: '12px', fontSize: 14 } }}
           />
-          <Button variant="contained" onClick={send} disabled={sending || !draft.trim()}>
+          <Button
+            variant="contained"
+            onClick={send}
+            disabled={sending || !draft.trim()}
+            sx={{ minHeight: 46, px: 3 }}
+          >
             Send
           </Button>
         </Stack>
@@ -388,7 +451,6 @@ export function ConsolePage() {
 
   const filterKey = useMemo(() => JSON.stringify(filters), [filters])
   const conversations = usePolling(() => api.conversations(filters), 3000, filterKey)
-  const metrics = usePolling(() => api.metrics(), 5000)
   const brands = usePolling(() => api.brands(), 60000)
 
   const rows = conversations.data?.conversations ?? []
@@ -423,16 +485,14 @@ export function ConsolePage() {
         </Box>
       )}
 
-      <Box sx={{ px: 2, py: 0.9, borderBottom: '1px solid', borderColor: 'divider' }}>
-        <MetricsLine metrics={metrics.data} />
-      </Box>
-
       <Box
         sx={{
           display: 'grid',
           gridTemplateColumns: { xs: '1fr', lg: '340px 1fr' },
           flex: { lg: 1 },
           minHeight: 0,
+          overflow: 'hidden',
+          bgcolor: 'background.paper',
         }}
       >
         <Box
@@ -440,15 +500,21 @@ export function ConsolePage() {
             display: { xs: mobileDetail ? 'none' : 'flex', lg: 'flex' },
             flexDirection: 'column',
             minHeight: 0,
-            borderRight: { lg: '1px solid' },
-            borderBottom: { xs: '1px solid', lg: 'none' },
-            borderColor: 'divider',
+            borderRight: { lg: '1px solid rgba(0, 0, 0, 0.07)' },
+            borderBottom: { xs: '1px solid rgba(0, 0, 0, 0.07)', lg: 'none' },
+            bgcolor: tokens.pane,
           }}
         >
           <Stack
             direction="row"
             spacing={1}
-            sx={{ px: 1.5, py: 1, alignItems: 'center', borderBottom: '1px solid', borderColor: 'divider' }}
+            sx={{
+              px: 1.5,
+              py: 1,
+              alignItems: 'center',
+              borderBottom: '1px solid rgba(0, 0, 0, 0.07)',
+              bgcolor: 'background.paper',
+            }}
           >
             <TextField
               placeholder="Search AWB"
@@ -493,66 +559,48 @@ export function ConsolePage() {
             transformOrigin={{ vertical: 'top', horizontal: 'left' }}
           >
             <Stack spacing={1.5} sx={{ p: 1.5, width: 260 }}>
-              <FormControl fullWidth>
-                <InputLabel>Status</InputLabel>
-                <Select label="Status" value={filters.status ?? ''} onChange={(e) => set('status')(e.target.value)}>
-                  <MenuItem value="">Any</MenuItem>
-                  {['open', 'needs_human', 'resolved', 'opted_out'].map((value) => (
-                    <MenuItem key={value} value={value}>
-                      {value.replace('_', ' ')}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-              <FormControl fullWidth>
-                <InputLabel>Reason</InputLabel>
-                <Select label="Reason" value={filters.reason_code ?? ''} onChange={(e) => set('reason_code')(e.target.value)}>
-                  <MenuItem value="">Any</MenuItem>
-                  {REASONS.map((value) => (
-                    <MenuItem key={value} value={value}>
-                      {value.replaceAll('_', ' ').toLowerCase()}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-              <FormControl fullWidth>
-                <InputLabel>Outcome</InputLabel>
-                <Select label="Outcome" value={filters.outcome ?? ''} onChange={(e) => set('outcome')(e.target.value)}>
-                  <MenuItem value="">Any</MenuItem>
-                  {OUTCOMES.map((value) => (
-                    <MenuItem key={value} value={value}>
-                      {value}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-              <FormControl fullWidth>
-                <InputLabel>Language</InputLabel>
-                <Select label="Language" value={filters.language ?? ''} onChange={(e) => set('language')(e.target.value)}>
-                  <MenuItem value="">Any</MenuItem>
-                  {LANGUAGES.map((value) => (
-                    <MenuItem key={value} value={value}>
-                      {value}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-              <FormControl fullWidth>
-                <InputLabel>Brand</InputLabel>
-                <Select label="Brand" value={filters.brand ?? ''} onChange={(e) => set('brand')(e.target.value)}>
-                  <MenuItem value="">Any</MenuItem>
-                  {(brands.data?.brands ?? []).map((value) => (
-                    <MenuItem key={value} value={value}>
-                      {value}
-                    </MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-              {activeCount > 0 && (
-                <Button variant="text" onClick={() => setFilters({})} sx={{ color: 'text.secondary', alignSelf: 'flex-start' }}>
-                  Clear filters
-                </Button>
-              )}
+              <FilterSelect
+                label="Status"
+                value={filters.status ?? ''}
+                options={STATUSES.map((value) => [value, value.replace('_', ' ')])}
+                onChange={set('status')}
+              />
+              <FilterSelect
+                label="Reason"
+                value={filters.reason_code ?? ''}
+                options={REASONS.map((value) => [
+                  value,
+                  value.replaceAll('_', ' ').toLowerCase(),
+                ])}
+                onChange={set('reason_code')}
+              />
+              <FilterSelect
+                label="Outcome"
+                value={filters.outcome ?? ''}
+                options={OUTCOMES.map((value) => [value, value])}
+                onChange={set('outcome')}
+              />
+              <FilterSelect
+                label="Language"
+                value={filters.language ?? ''}
+                options={LANGUAGES.map((value) => [value, value])}
+                onChange={set('language')}
+              />
+              <FilterSelect
+                label="Brand"
+                value={filters.brand ?? ''}
+                options={(brands.data?.brands ?? []).map((value) => [value, value])}
+                onChange={set('brand')}
+              />
+              <Button
+                variant="outlined"
+                color="primary"
+                fullWidth
+                onClick={() => setFilters({})}
+                disabled={activeCount === 0}
+              >
+                Clear filters
+              </Button>
             </Stack>
           </Popover>
         </Box>
@@ -575,7 +623,6 @@ export function ConsolePage() {
               onDraft={(text) => setDrafts((current) => ({ ...current, [selectedId]: text }))}
               onChanged={() => {
                 void conversations.refresh()
-                void metrics.refresh()
               }}
               onBack={() => setMobileDetail(false)}
             />

@@ -16,14 +16,6 @@ const VIEWS = [
   { label: 'Guardrails', href: '/guardrails', icon: ShieldOutlinedIcon },
 ]
 
-const STATUS_VIEWS = [
-  { label: 'All conversations', href: '/' },
-  { label: 'Open', href: '/?status=open' },
-  { label: 'Needs human', href: '/?status=needs_human' },
-  { label: 'Resolved', href: '/?status=resolved' },
-  { label: 'Opted out', href: '/?status=opted_out' },
-]
-
 function SectionLabel({ children }: { children: string }) {
   return (
     <Typography sx={{ px: 1.5, pt: 2, pb: 0.5, fontSize: 11.5, fontWeight: 500, color: 'text.disabled' }}>
@@ -74,11 +66,7 @@ function NavRow({
 /** Linear's sidebar: dimmer than the content, 32px rows, views as navigation. */
 export function Sidebar({ pathname, onNavigate }: { pathname: string; onNavigate?: () => void }) {
   const isChat = pathname.startsWith('/chat')
-  // the Console view stays selected whatever status filter is applied - the
-  // view and the filter are two independent things
   const isConsole = !isChat && !pathname.startsWith('/guardrails')
-  const query = new URLSearchParams(window.location.search)
-  const status = query.get('status') ?? ''
 
   return (
     <Box
@@ -89,7 +77,7 @@ export function Sidebar({ pathname, onNavigate }: { pathname: string; onNavigate
         flexDirection: 'column',
         bgcolor: tokens.sidebar,
         borderRight: '1px solid',
-        borderColor: 'divider',
+        borderColor: tokens.borderSoft,
         height: '100%',
         overflowY: 'auto',
       }}
@@ -131,25 +119,6 @@ export function Sidebar({ pathname, onNavigate }: { pathname: string; onNavigate
         })}
       </List>
 
-      {!isChat && (
-        <>
-          <SectionLabel>Status</SectionLabel>
-          <List disablePadding sx={{ px: 0.75 }}>
-            {STATUS_VIEWS.map(({ label, href }) => {
-              const value = new URLSearchParams(href.split('?')[1] ?? '').get('status') ?? ''
-              return (
-                <NavRow
-                  key={href}
-                  label={label}
-                  href={href}
-                  active={isConsole && status === value}
-                  onNavigate={onNavigate}
-                />
-              )
-            })}
-          </List>
-        </>
-      )}
     </Box>
   )
 }

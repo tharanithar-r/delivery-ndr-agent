@@ -7,12 +7,17 @@ import { createTheme } from '@mui/material/styles'
  */
 export const tokens = {
   canvas: '#ffffff',
-  sidebar: '#f9f9f9',
+  // Four tonal steps so a section can be told from its neighbour without a
+  // heavy line: page behind panels, pane inside a panel, white content, hover.
+  page: '#eef0f3',
+  sidebar: '#f8f8fa',
+  pane: '#fbfbfc',
   surface: '#ffffff',
   subtle: '#f4f5f6',
   hover: '#f2f3f4',
   selected: '#eceef0',
   border: 'rgba(0, 0, 0, 0.07)',
+  borderSoft: 'rgba(0, 0, 0, 0.05)',
   borderStrong: 'rgba(0, 0, 0, 0.12)',
   text: '#282a30',
   textSecondary: '#6b6f76',
@@ -36,7 +41,7 @@ export const theme = createTheme({
     warning: { main: '#9a6a1f' },
     error: { main: '#b4402f' },
     info: { main: '#4a6b8a' },
-    background: { default: tokens.canvas, paper: tokens.surface },
+    background: { default: tokens.page, paper: tokens.surface },
     text: { primary: tokens.text, secondary: tokens.textSecondary, disabled: tokens.textMuted },
     divider: tokens.border,
   },
@@ -59,7 +64,7 @@ export const theme = createTheme({
         body: {
           fontFeatureSettings: '"cv01" 1, "ss03" 1, "tnum" 1',
           WebkitFontSmoothing: 'antialiased',
-          backgroundColor: tokens.canvas,
+          backgroundColor: tokens.page,
         },
         '*': { scrollbarWidth: 'thin' },
         '*::-webkit-scrollbar': { width: 10, height: 10 },

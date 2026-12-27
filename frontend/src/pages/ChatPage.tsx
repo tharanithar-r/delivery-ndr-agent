@@ -78,6 +78,7 @@ export function ChatPage() {
         sx={{
           border: '1px solid',
           borderColor: 'divider',
+          bgcolor: 'background.paper',
           borderRadius: 2,
           display: 'flex',
           flexDirection: 'column',
@@ -95,7 +96,12 @@ export function ChatPage() {
             onChange={(event) => setSelected(event.target.value)}
             displayEmpty
             aria-label="Conversation"
-            sx={{ width: 190, fontSize: 12.5, fontFamily: monoFont, '& .MuiSelect-select': { py: 0.5 } }}
+            sx={{
+              width: 230,
+              fontSize: 13.5,
+              fontFamily: monoFont,
+              '& .MuiSelect-select': { py: 1.25 },
+            }}
           >
             {rows.map((row) => (
               <MenuItem key={row.id} value={row.id} sx={{ fontFamily: monoFont, fontSize: 12.5 }}>
@@ -162,11 +168,13 @@ export function ChatPage() {
                 void send()
               }
             }}
+            sx={{ '& .MuiOutlinedInput-input': { py: '12px', fontSize: 14 } }}
           />
           <Button
             variant="contained"
             onClick={send}
             disabled={sending || !draft.trim() || !selectedId}
+            sx={{ minHeight: 46, px: 3 }}
           >
             Send
           </Button>

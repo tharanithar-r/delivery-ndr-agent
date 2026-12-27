@@ -10,6 +10,7 @@ import Typography from '@mui/material/Typography'
 import { useEffect, useState } from 'react'
 
 import { CommandMenu } from './components/CommandMenu'
+import { HeaderMetrics } from './components/HeaderMetrics'
 import { Sidebar } from './components/Sidebar'
 import { ChatPage } from './pages/ChatPage'
 import { ConsolePage } from './pages/ConsolePage'
@@ -86,6 +87,8 @@ export default function App() {
               {guardrails ? 'Guardrails' : chat ? 'Customer chat' : 'Conversations'}
             </Typography>
 
+            {!chat && !guardrails && <HeaderMetrics />}
+
             <Box sx={{ flex: 1 }} />
 
             <Button
@@ -94,8 +97,8 @@ export default function App() {
               onClick={() => setCommandOpen(true)}
               startIcon={<SearchOutlinedIcon sx={{ fontSize: 15 }} />}
               sx={{
-                color: 'text.secondary',
-                borderColor: 'divider',
+                color: 'primary.main',
+                borderColor: 'primary.main',
                 fontSize: 12.5,
                 display: { xs: 'none', sm: 'inline-flex' },
               }}

@@ -639,7 +639,7 @@ def list_conversations(
 @app.get("/api/brands")
 def list_brands() -> dict:
     """FR-5.2 the brand filter's options: the configured brands plus any seen."""
-    seen = {row[0] for row in store().brands()}
+    seen = set(store().brands())
     return {"brands": sorted(seen | set(BRANDS))}
 
 

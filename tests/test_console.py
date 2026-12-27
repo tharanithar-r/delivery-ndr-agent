@@ -205,3 +205,18 @@ def test_the_console_offers_release_for_a_manual_takeover():
     squeezed = " ".join(source.split())
     assert "conversation.human_takeover === 1" in squeezed
     assert "Return to agent" in squeezed
+
+
+def test_the_brand_list_never_shows_initials(client):
+    # the brand filter offered "P" and "W" because the store returns names and the
+    # endpoint indexed row[0] into each of them
+    store = main.store()
+    store.open_conversation(
+        "c11", "AWB11", language="en", brand="Plum", reason_code="ADDRESS_ISSUE"
+    )
+
+    brands = client.get("/api/brands").json()["brands"]
+
+    assert "Plum" in brands
+    assert "P" not in brands
+    assert all(len(brand) > 1 for brand in brands), f"single-letter brand in {brands}"
