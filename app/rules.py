@@ -159,6 +159,22 @@ def has_house_number(line1: str) -> bool:
     return HOUSE_NUMBER_RE.search(line1) is not None
 
 
+def missing_address_fields(address: Address) -> tuple[str, ...]:
+    """FR-3.5 which of the three the courier still needs.
+
+    Asking for all three again when only a landmark is missing is how a
+    customer ends up resending the same address four times.
+    """
+    missing: list[str] = []
+    if not address.line1.strip() or not has_house_number(address.line1):
+        missing.append("house_number")
+    if not address.landmark.strip():
+        missing.append("landmark")
+    if not is_pincode(address.pincode):
+        missing.append("pincode")
+    return tuple(missing)
+
+
 def check_address(address: Address) -> Codes | None:
     """FR-3.5 the courier needs a door number, a landmark and a pincode."""
     if not address.line1.strip() or not has_house_number(address.line1):

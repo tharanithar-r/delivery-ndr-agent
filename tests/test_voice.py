@@ -431,3 +431,56 @@ async def test_the_opt_out_confirmation_is_the_template_with_no_question():
     assert turn.replies == [say("opt_out_done", "hinglish")]
     assert "?" not in turn.replies[0], "the last message does not invite another exchange"
     assert len(calls) == 1, "no rephrasing call on an opt-out"
+
+
+# --- the production chat: the ask named all three fields every time ----------
+
+
+@pytest.mark.anyio
+async def test_the_address_ask_names_only_what_is_actually_missing():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1", language="en")
+
+    # street and pincode, no house number and no landmark
+    turn = await respond(
+        conversation,
+        "vignesh empire, 620003",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+    from app.safety import Codes
+
+    facts = calls[-1]["messages"][1]["content"]
+    assert turn.refusal is Codes.ADDRESS_INCOMPLETE
+    assert "house number" in facts and "landmark" in facts
+    assert "pincode" not in facts, "the customer already gave the pincode"
+
+    # now a house number and the pincode, still no landmark
+    turn = await respond(
+        conversation,
+        "214,Vignesh empire,woraiyur,trichy-620003",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=1.0,
+    )
+    facts = calls[-1]["messages"][1]["content"]
+    assert turn.refusal is Codes.ADDRESS_INCOMPLETE
+    assert "landmark" in facts
+    assert "house number" not in facts, "asking again for what we already have is the loop"
+
+    # and the landmark completes it
+    turn = await respond(
+        conversation,
+        "near Trichy bus stand",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=2.0,
+    )
+    assert turn.refusal is None
+    assert conversation.proposal is not None
+    assert conversation.proposal.payload["landmark"] == "Trichy bus stand"
+    assert conversation.proposal.payload["pincode"] == "620003"

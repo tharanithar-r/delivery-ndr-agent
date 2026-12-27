@@ -21,13 +21,14 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from .replies import day_label, say, slot_word
+from .replies import address_need, day_label, say, slot_word
 from .rules import (
     SLOTS,
     Address,
     check_address,
     check_pincode,
     check_reattempt_date,
+    missing_address_fields,
     resolve_date,
     suggest_valid_date,
 )
@@ -397,9 +398,13 @@ def route_decision(
                 status="open",
             )
         if refusal is not None:
-            return Turn(
-                [say("address_incomplete", conversation.language)], refusal=refusal, status="open"
+            missing = missing_address_fields(address)
+            reply = (
+                address_need(conversation.language, missing)
+                if 0 < len(missing) < 3
+                else say("address_incomplete", conversation.language)
             )
+            return Turn([reply], refusal=refusal, status="open")
         propose(
             conversation,
             "address_update",

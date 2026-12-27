@@ -55,6 +55,13 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "ta": "முதலில் நாள் மற்றும் நேரம் சொல்லுங்கள், பிறகு உறுதி செய்கிறேன்.",
         "tanglish": "Naal, time sollunga - naan book pannidren.",
     },
+    "address_need": {
+        "en": "Almost there - I just need {fields}.",
+        "hinglish": "Bas {fields} chahiye.",
+        "hi": "बस {fields} चाहिए।",
+        "ta": "{fields} மட்டும் தேவை.",
+        "tanglish": "{fields} mattum venum.",
+    },
     "address_incomplete": {
         "en": "I still need the house number, a landmark and the six digit pincode.",
         "hinglish": "Mujhe house number, landmark aur 6-digit pincode chahiye.",
@@ -131,6 +138,51 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "tanglish": "Seri - ini ungaluku message varaadhu.",
     },
 }
+
+
+ADDRESS_FIELD_WORDS: dict[str, dict[str, str]] = {
+    "en": {
+        "house_number": "the house number",
+        "landmark": "a landmark near you",
+        "pincode": "the six-digit pincode",
+    },
+    "hinglish": {
+        "house_number": "house number",
+        "landmark": "paas ka landmark",
+        "pincode": "6-digit pincode",
+    },
+    "hi": {
+        "house_number": "मकान नंबर",
+        "landmark": "पास का लैंडमार्क",
+        "pincode": "6 अंकों का पिनकोड",
+    },
+    "ta": {
+        "house_number": "வீட்டு எண்",
+        "landmark": "அருகில் உள்ள அடையாளம்",
+        "pincode": "6 இலக்க பின்கோட்",
+    },
+    "tanglish": {
+        "house_number": "house number",
+        "landmark": "arukku pakkathula landmark",
+        "pincode": "6-digit pincode",
+    },
+}
+
+FIELD_JOIN = {"en": "and", "hinglish": "aur", "hi": "और", "ta": "மற்றும்", "tanglish": "and"}
+
+
+def address_need(language: str, missing: tuple[str, ...]) -> str:
+    """Ask for exactly the fields still missing, not for all three again."""
+    words = ADDRESS_FIELD_WORDS.get(language) or ADDRESS_FIELD_WORDS["en"]
+    parts = [words[field] for field in missing if field in words]
+    joiner = FIELD_JOIN.get(language) or "and"
+    if len(parts) <= 1:
+        fields = "".join(parts)
+    elif len(parts) == 2:
+        fields = f"{parts[0]} {joiner} {parts[1]}"
+    else:
+        fields = f"{', '.join(parts[:-1])} {joiner} {parts[-1]}"
+    return say("address_need", language, fields=fields)
 
 
 def slot_word(slot: str, language: str) -> str:
