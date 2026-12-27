@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -84,5 +85,10 @@ def test_the_guardrails_page_is_served(monkeypatch):
     response = TestClient(main.app).get("/guardrails")
 
     assert response.status_code == 200
-    assert "Guardrails" in response.text
-    assert "to_llm_context" in response.text
+    # the page itself now lives in the React app; the content is checked
+    # against its source so the rules cannot be dropped silently
+    source = (
+        Path(__file__).resolve().parent.parent / "frontend" / "src" / "pages" / "GuardrailsPage.tsx"
+    ).read_text()
+    assert "Guardrails" in source
+    assert "to_llm_context" in source

@@ -1,4 +1,4 @@
-.PHONY: install requirements lint fmt test
+.PHONY: install requirements lint fmt test web
 
 install:
 	uv sync
@@ -16,3 +16,7 @@ fmt:
 
 test:
 	uv run pytest
+
+# Rebuild the React console into app/static/app, which FastAPI serves.
+web:
+	cd frontend && npm install && npm run build

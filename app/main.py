@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import secrets
 import time
@@ -20,14 +21,16 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .agent import Conversation, Proposal, reminder
+from .brands import BRANDS
 from .ingest import poll_forever, to_row
 from .llm import LlmClient, LlmError
 from .orchestrator import opening_message, respond
 from .rules import ist_today
-from .safety import to_llm_context
+from .safety import MaskingFilter, is_stop, to_llm_context
 from .store import Store
 from .tms import TmsClient, TmsError, WriteResult
 from .vault import Vault
@@ -41,9 +44,20 @@ REMINDER_INTERVAL_SECONDS = float(os.environ.get("REMINDER_INTERVAL_SECONDS", 60
 REMINDER_IDLE_SECONDS = float(os.environ.get("REMINDER_IDLE_SECONDS", 3600))
 
 
+def install_masking() -> None:
+    """FR-6.2 put the masking filter on every logger that can print a record."""
+    filt = MaskingFilter()
+    for name in ("", "app", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        logger = logging.getLogger(name)
+        logger.addFilter(filt)
+        for handler in logger.handlers:
+            handler.addFilter(filt)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """Start the background work with the server, and stop it cleanly."""
+    install_masking()
     tasks = _start_background_work()
     try:
         yield
@@ -340,6 +354,7 @@ async def create_conversation(body: NewConversation) -> dict:
         conversation.awb,
         language=conversation.language,
         reason_code=context.get("reason_code"),
+        brand=context.get("brand"),
     )
     _persist(session)
 
@@ -384,17 +399,29 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
     store().add_message(conversation_id, "customer", body.text, language=conversation.language)
     stored = store().conversation(conversation_id)
     if stored and stored["human_takeover"]:
-        # FR-5.4 once an operator takes over, the agent stays out of it
+        # FR-6.4 a STOP is legal, not a routing question: it is honoured even
+        # while the ops desk owns the thread, and the opt-out reaches the TMS
+        if is_stop(body.text):
+            conversation.opted_out = True
+            conversation.status = "opted_out"
+            try:
+                result = await apply_write(client, conversation.awb, "opt_out", {})
+            except (TmsError, ValueError) as exc:
+                conversation.needs_human = True
+                store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
+            else:
+                conversation.outcome = "opt_out"
+                store().add_timeline(
+                    conversation.awb,
+                    f"WRITEBACK_{result.status.upper()}",
+                    f"opt_out {result.idempotency_key[:12]}",
+                )
+            _persist(session)
+        # FR-5.4 the agent still stays out of the conversation itself
         return {"messages": []}
 
     async def lookup(pincode: str):
         return await client.get_pincode(pincode)
-
-    async def lookup_address() -> dict:
-        # FR-6.1 the address is read straight from the TMS for a read-back and
-        # never enters a model prompt
-        shipment = await client.get_shipment(conversation.awb)
-        return shipment.get("address") or {}
 
     totals = llm().totals
     before = (totals["prompt_tokens"], totals["completion_tokens"], totals["cost_inr"])
@@ -408,7 +435,6 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
             today=ist_today(),
             now=time.time(),
             pincode_lookup=lookup,
-            address_lookup=lookup_address,
         )
     except LlmError:
         # NFR-10 degrade, don't crash the turn
@@ -465,6 +491,10 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
 # --- ops console (M5) -------------------------------------------------------
 
 STATIC = Path(__file__).parent / "static"
+# The React bundle built from frontend/ by `npm run build`.
+WEB = STATIC / "app"
+WEB.mkdir(parents=True, exist_ok=True)
+app.mount("/app", StaticFiles(directory=WEB), name="web")
 
 # Never expose the caller's TMS key, the model context or the proposal state
 # over HTTP - the console has no auth, and a key is not UI data.
@@ -481,6 +511,7 @@ def list_conversations(
     reason_code: str | None = None,
     outcome: str | None = None,
     language: str | None = None,
+    brand: str | None = None,
     q: str | None = None,
 ) -> dict:
     """FR-5.1 live list, FR-5.2 filters."""
@@ -492,10 +523,18 @@ def list_conversations(
                 reason_code=reason_code or None,
                 outcome=outcome or None,
                 language=language or None,
+                brand=brand or None,
                 q=q or None,
             )
         ]
     }
+
+
+@app.get("/api/brands")
+def list_brands() -> dict:
+    """FR-5.2 the brand filter's options: the configured brands plus any seen."""
+    seen = {row[0] for row in store().brands()}
+    return {"brands": sorted(seen | set(BRANDS))}
 
 
 @app.get("/api/conversations/{conversation_id}")
@@ -517,10 +556,10 @@ def take_over(conversation_id: str) -> dict:
     row = store().conversation(conversation_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown conversation")
-    store().update_conversation(
-        conversation_id, human_takeover=1, needs_human=1, status="needs_human"
-    )
-    store().add_timeline(row["awb"], "HUMAN_TAKEOVER", conversation_id)
+    if store().take_over(conversation_id):
+        # only the call that actually took the thread logs the event, so two
+        # operators clicking at once leave one takeover and one timeline entry
+        store().add_timeline(row["awb"], "HUMAN_TAKEOVER", conversation_id)
     return {"conversation": _public(store().conversation(conversation_id))}
 
 
@@ -547,14 +586,15 @@ def get_metrics() -> dict:
 @app.get("/guardrails")
 def guardrails_page() -> FileResponse:
     """FR-5.7 the judge-facing page: every protection and where it is enforced."""
-    return FileResponse(STATIC / "guardrails.html")
+    return FileResponse(WEB / "index.html")
 
 
 @app.get("/")
 def console_page() -> FileResponse:
-    return FileResponse(STATIC / "console.html")
+    """The single-page console. /chat is the same bundle, routed on the path."""
+    return FileResponse(WEB / "index.html")
 
 
 @app.get("/chat")
 def chat_page() -> FileResponse:
-    return FileResponse(STATIC / "chat.html")
+    return FileResponse(WEB / "index.html")

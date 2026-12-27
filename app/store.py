@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS conversation (
     awb              TEXT NOT NULL,
     status           TEXT NOT NULL,
     language         TEXT,
+    brand            TEXT,
     reason_code      TEXT,
     outcome          TEXT,
     outcome_payload  TEXT,
@@ -73,6 +74,8 @@ CREATE TABLE IF NOT EXISTS timeline_event (
 );
 
 CREATE INDEX IF NOT EXISTS timeline_by_awb ON timeline_event (awb, id);
+
+CREATE INDEX IF NOT EXISTS message_by_conversation ON message (conversation_id, id);
 
 CREATE TABLE IF NOT EXISTS usage (
     conversation_id    TEXT PRIMARY KEY,
@@ -127,11 +130,21 @@ class Store:
             "context": "TEXT",
             "proposal": "TEXT",
             "draft": "TEXT",
+            "brand": "TEXT",
         }
         present = {row["name"] for row in self._db.execute("PRAGMA table_info(conversation)")}
         for column, ddl in wanted.items():
             if column not in present:
                 self._db.execute(f"ALTER TABLE conversation ADD COLUMN {column} {ddl}")
+        if "brand" not in present:
+            # FR-5.2 the brand filter needs its own column; older rows keep it
+            # in the session context
+            self._db.execute(
+                """UPDATE conversation
+                      SET brand = json_extract(context, '$.brand')
+                    WHERE brand IS NULL AND context IS NOT NULL"""
+            )
+        self._db.commit()
 
     def record_ndr(self, row: dict[str, Any]) -> bool:
         """FR-2.7 store an NDR once. Returns True when it is new."""
@@ -203,15 +216,16 @@ class Store:
         *,
         language: str | None = None,
         reason_code: str | None = None,
+        brand: str | None = None,
         status: str = "open",
     ) -> None:
         """FR-5.1 the console lists conversations out of this table."""
         with self._lock:
             self._db.execute(
                 """INSERT OR IGNORE INTO conversation
-                       (id, awb, status, language, reason_code, opened_at)
-                   VALUES (?,?,?,?,?,?)""",
-                (conversation_id, awb, status, language, reason_code, _now()),
+                       (id, awb, status, language, brand, reason_code, opened_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (conversation_id, awb, status, language, brand, reason_code, _now()),
             )
             self._db.commit()
 
@@ -233,6 +247,23 @@ class Store:
                 (conversation_id, role, text, _now(), language, guard_verdict),
             )
             self._db.commit()
+
+    def take_over(self, conversation_id: str) -> bool:
+        """FR-5.4 claim a conversation for the ops desk.
+
+        Atomic: the row only changes if nobody had taken it yet, so two
+        operators clicking at once cannot both log a takeover. Returns True
+        when this call is the one that took it.
+        """
+        with self._lock:
+            cursor = self._db.execute(
+                """UPDATE conversation
+                      SET human_takeover = 1, needs_human = 1, status = 'needs_human'
+                    WHERE id = ? AND human_takeover = 0""",
+                (conversation_id,),
+            )
+            self._db.commit()
+            return cursor.rowcount > 0
 
     def update_conversation(self, conversation_id: str, **fields: Any) -> None:
         allowed = {
@@ -348,6 +379,7 @@ class Store:
         reason_code: str | None = None,
         outcome: str | None = None,
         language: str | None = None,
+        brand: str | None = None,
         q: str | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
@@ -359,6 +391,7 @@ class Store:
             ("reason_code", reason_code),
             ("outcome", outcome),
             ("language", language),
+            ("brand", brand),
         ):
             if value:
                 clauses.append(f"{column} = ?")
@@ -372,6 +405,13 @@ class Store:
             (*params, limit),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def brands(self) -> list[str]:
+        """The brands actually present in the table, for the console filter."""
+        rows = self._db.execute(
+            "SELECT DISTINCT brand FROM conversation WHERE brand IS NOT NULL AND brand != ''"
+        ).fetchall()
+        return [row[0] for row in rows]
 
     def conversation(self, conversation_id: str) -> dict[str, Any] | None:
         row = self._db.execute(
