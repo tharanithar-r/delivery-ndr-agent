@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from .agent import Conversation, Turn
+from .agent import TAMIL_SCRIPT, Conversation, Turn
 from .llm import LlmClient, LlmError
 from .safety import from_model, to_model
 
@@ -136,5 +136,9 @@ async def rephrase(
 
     text = _clean(result.text)
     if not usable(text, turn):
+        return turn
+    if conversation.language == "tanglish" and TAMIL_SCRIPT.search(text):
+        # the customer writes Roman letters: a Tamil-script word is not their
+        # language, whatever the model felt like writing
         return turn
     return replace(turn, replies=[from_model(text, tokens)])

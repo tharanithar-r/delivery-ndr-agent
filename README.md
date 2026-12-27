@@ -2,7 +2,7 @@
  
 An AI agent for cash-on-delivery parcels that fail delivery. It messages the customer in their own language, resolves what can be resolved in chat (a new slot, a corrected address or online payment) and writes the outcome to the TMS so the courier sees it on the next run.
  
-**Live demo:** `LIVE_URL_HERE`
+**Live demo:** `https://deliverynsr.royalsoftware.in/`
  
 | Page | Path |
 |---|---|

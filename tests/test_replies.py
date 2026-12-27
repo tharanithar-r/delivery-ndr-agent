@@ -185,7 +185,7 @@ def test_every_template_exists_in_every_language():
 
     from app.replies import SLOT_WORDS, TEMPLATES, say
 
-    languages = {"en", "hi", "hinglish", "ta"}
+    languages = {"en", "hi", "hinglish", "ta", "tanglish"}
     for key, table in TEMPLATES.items():
         assert set(table) == languages, f"{key} is missing a language"
         for language in languages:

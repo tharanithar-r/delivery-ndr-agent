@@ -426,11 +426,14 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
         if replay is not None:
             return replay
         response = await _handle_turn(conversation_id, body)
-        if response["messages"]:
+        session = _sessions.get(conversation_id)
+        opted_out = bool(session and session.conversation.opted_out)
+        if response["messages"] and not opted_out:
             _last_turn[conversation_id] = (body.text, time.time(), response)
         else:
-            # nothing was said, so there is nothing to replay: a repeat of this
-            # message should get another attempt (a failed opt-out, say)
+            # Nothing was said, or the customer just opted out: a repeat of this
+            # message must not replay a confirmation to someone who asked us to
+            # stop. It gets another attempt instead (a failed opt-out, say).
             _last_turn.pop(conversation_id, None)
         return response
 
@@ -696,6 +699,9 @@ def release(conversation_id: str) -> dict:
 @app.post("/api/conversations/{conversation_id}/reply")
 def ops_reply(conversation_id: str, body: NewMessage) -> dict:
     """An operator replies by hand. Taking over is implied."""
+    if not body.text.strip():
+        # nothing to send: say so before the takeover and the transcript move
+        raise HTTPException(status_code=422, detail="text must not be empty")
     row = store().conversation(conversation_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown conversation")

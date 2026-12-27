@@ -574,45 +574,187 @@ DEVANAGARI = re.compile(r"[\u0900-\u097f]")
 # tie-break for when the model contradicts the words in front of it, not a
 # language detector. Anything the model gets right needs no entry here.
 HINDI_CUES = frozenset(
-    {"kal", "subah", "shaam", "sham", "dopahar", "pata", "nahi", "nhi", "chahiye", "ghar", "ya"}
+    {
+        "kal",
+        "subah",
+        "shaam",
+        "sham",
+        "dopahar",
+        "raat",
+        "aaj",
+        "parso",
+        "pata",
+        "nahi",
+        "nahin",
+        "nhi",
+        "chahiye",
+        "chahiya",
+        "ghar",
+        "ya",
+        "mujhe",
+        "mera",
+        "meri",
+        "karo",
+        "kardo",
+        "dijiye",
+        "bhejo",
+        "paise",
+        "hai",
+        "hain",
+        "tha",
+        "thi",
+        "haan",
+        "theek",
+        "thik",
+        "sahi",
+        "galat",
+        "bhai",
+        "kitna",
+        "kab",
+        "kaise",
+    }
 )
 TAMIL_CUES = frozenset(
-    {"naalaiku", "naalai", "venum", "vendam", "illa", "pannunga", "saayankalam", "kaalaila"}
+    {
+        "naalaiku",
+        "naalai",
+        "naalaikku",
+        "enaku",
+        "enakku",
+        "naan",
+        "neenga",
+        "venum",
+        "vendam",
+        "pannunga",
+        "pannava",
+        "panren",
+        "pannitten",
+        "panniyachu",
+        "vaanga",
+        "vaango",
+        "vanakkam",
+        "saayankalam",
+        "sayankalam",
+        "kaalaila",
+        "kalaila",
+        "maalai",
+        "madhiyana",
+        "veetla",
+        "illa",
+        "aama",
+        "aamaa",
+        "seri",
+        "sari",
+        "romba",
+        "nalla",
+        "irukku",
+        "anuppunga",
+        "anuppadheenga",
+        "podhum",
+        "enna",
+        "epdi",
+        "evlo",
+        "yaaru",
+    }
+)
+# Words that only English uses. "ok", "yes", "no" and "thanks" are deliberately
+# absent: they are said in every language and must not move the thread.
+ENGLISH_CUES = frozenset(
+    {
+        "tomorrow",
+        "today",
+        "afternoon",
+        "morning",
+        "evening",
+        "night",
+        "please",
+        "address",
+        "delivery",
+        "deliver",
+        "order",
+        "house",
+        "number",
+        "pincode",
+        "landmark",
+        "cancel",
+        "return",
+        "refund",
+        "discount",
+        "payment",
+        "pay",
+        "what",
+        "when",
+        "where",
+        "why",
+        "how",
+        "the",
+        "is",
+        "are",
+        "was",
+        "my",
+        "that",
+        "this",
+        "for",
+        "and",
+        "not",
+        "don't",
+        "dont",
+        "want",
+        "need",
+        "call",
+        "office",
+        "home",
+        "can",
+        "could",
+        "would",
+        "you",
+    }
 )
 WORD = re.compile(r"[a-z]+")
 
 
 def _cue_language(text: str) -> str:
-    """What the words themselves say, when they clearly lean one way."""
-    words = set(WORD.findall((text or "").lower()))
-    hindi = len(words & HINDI_CUES)
+    """What the customer's own words point at, or "" when they point nowhere.
+
+    Script first. Then the romanised cue words - Hindi or Tamil beats English
+    because a Hinglish or Tanglish speaker mixes English words into every
+    sentence. English wins only when neither is present.
+    """
+    if not text:
+        return ""
+    if TAMIL_SCRIPT.search(text):
+        return "ta"
+    if DEVANAGARI.search(text):
+        return "hi"
+
+    words = set(WORD.findall(text.lower()))
     tamil = len(words & TAMIL_CUES)
-    if hindi > tamil:
-        return "hinglish"
-    if tamil > hindi:
-        return "tanglish"
+    hindi = len(words & HINDI_CUES)
+    if tamil != hindi:
+        return "tanglish" if tamil > hindi else "hinglish"
+    if tamil:
+        return ""
+    if words & ENGLISH_CUES:
+        return "en"
     return ""
 
 
 def settle_language(language: str, text: str, current: str) -> str:
     """The language the next reply goes out in.
 
-    A script claim has to match the script: plain Latin letters are not Tamil
-    script, whatever the model called them. When the words clearly lean the
-    other way, the words win - "kal shaam ya subah, pata nahi" is Hinglish even
-    when the customer cannot decide the slot. An empty answer keeps the language
-    already in use.
+    The customer's own words decide: the script, then the cue words. The
+    model's reading is only a hint - a message that says "reply in Tanglish"
+    is not written in Tanglish, and an English sentence stays English even if
+    the model called it something else. A message with no cue at all ("ok")
+    keeps the language already in use.
     """
+    cue = _cue_language(text)
+    if cue:
+        return cue
     if not language:
         return current
-    if language == "ta" and not TAMIL_SCRIPT.search(text or ""):
-        return "tanglish"
-    if language == "hi" and not DEVANAGARI.search(text or ""):
-        return "hinglish"
-    cue = _cue_language(text)
-    if cue and cue != language:
-        return cue
-    return language
+    # nothing in the text to go on: keep the thread's language
+    return current
 
 
 def _coerce_language(value: Any) -> str:

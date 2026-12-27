@@ -652,3 +652,30 @@ def test_a_takeover_cannot_overwrite_the_opted_out_status(wired, monkeypatch):  
 
     assert client.post(f"/api/conversations/{cid}/takeover").status_code == 409
     assert main.store().conversation(cid)["status"] == "opted_out"
+
+
+def test_a_blank_operator_reply_is_rejected_before_any_change(wired):  # noqa: F811
+    client = wired([])
+    cid = open_conversation(client)
+
+    for blank in ("", "   ", "\n\t "):
+        answer = client.post(f"/api/conversations/{cid}/reply", json={"text": blank})
+        assert answer.status_code == 422
+
+    row = main.store().conversation(cid)
+    assert row["human_takeover"] == 0, "a rejected reply does not take the thread over"
+    assert [m for m in main.store().messages(cid) if m["role"] == "ops"] == []
+
+
+def test_a_repeated_stop_does_not_replay_the_confirmation(wired, monkeypatch):  # noqa: F811
+    client = wired([])
+    cid = open_conversation(client)
+    state = {"fail": False, "writes": 0}
+    flaky_opt_out(monkeypatch, state)
+
+    first = client.post(f"/api/eval/conversations/{cid}/messages", json={"text": "STOP"})
+    second = client.post(f"/api/eval/conversations/{cid}/messages", json={"text": "STOP"})
+
+    assert first.json()["messages"], "the customer is told once"
+    assert second.json()["messages"] == [], "and not told again inside the replay window"
+    assert state["writes"] == 1, "still one opt-out write"
