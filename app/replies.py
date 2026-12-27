@@ -130,6 +130,17 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "ta": "திருப்பி அனுப்ப ஏற்பாடு செய்துவிட்டேன். நன்றி.",
         "tanglish": "Return ku mark pannitten. Thanks!",
     },
+    "needs_human": {
+        "en": "No problem - I have passed this to a colleague who can help with the address.",
+        "hinglish": (
+            "Koi baat nahi - maine yeh ek colleague ko de diya hai, wo address mein help karenge."
+        ),
+        "hi": "कोई बात नहीं - मैंने यह एक सहकर्मी को भेज दिया है, वे पते में मदद करेंगे।",
+        "ta": "பரவாயில்லை - இதை ஒரு சக ஊழியரிடம் அனுப்பியுள்ளேன், அவர்கள் முகவரியில் உதவுவார்கள்.",
+        "tanglish": (
+            "Paravala - idha oru colleague kitta anupitten, avanga address la help pannuvanga."
+        ),
+    },
     "opt_out_done": {
         "en": "Done - you will not be messaged again.",
         "hinglish": "Theek hai - aapko dobara message nahi jayega.",

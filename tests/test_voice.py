@@ -484,3 +484,182 @@ async def test_the_address_ask_names_only_what_is_actually_missing():
     assert conversation.proposal is not None
     assert conversation.proposal.payload["landmark"] == "Trichy bus stand"
     assert conversation.proposal.payload["pincode"] == "620003"
+
+
+# --- the production retest: confirmations that were not confirmations --------
+
+
+def test_a_yes_that_carries_a_question_or_another_topic_is_not_a_yes():
+    from app.safety import is_affirmative
+
+    assert is_affirmative("yes I have a question about my refund") is False
+    assert is_affirmative("yes, what about my refund?") is False
+    # the ones that really are confirmations stay confirmations
+    assert is_affirmative("yes go ahead") is True
+    assert is_affirmative("haan ji kar do") is True
+    assert is_affirmative("yes return it") is True
+
+
+@pytest.mark.anyio
+async def test_an_unrelated_yes_cannot_consume_the_proposal():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1")
+
+    await respond(
+        conversation,
+        "tomorrow morning pls",
+        llm=make_llm(
+            {"intent": "reattempt", "day_offset": 1, "slot": "morning", "language": "en"},
+            "ok",
+            calls,
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+    assert conversation.proposal is not None
+
+    turn = await respond(
+        conversation,
+        "yes I have a question about my refund",
+        llm=make_llm({"intent": "affirm", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=1.0,
+    )
+
+    assert turn.write is None, "a question is not a confirmation"
+    assert conversation.proposal is not None
+
+
+@pytest.mark.anyio
+async def test_a_changed_slot_voids_the_old_proposal():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1")
+    await respond(
+        conversation,
+        "tomorrow morning pls",
+        llm=make_llm(
+            {"intent": "reattempt", "day_offset": 1, "slot": "morning", "language": "en"},
+            "ok",
+            calls,
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+    assert conversation.proposal.payload["slot"] == "morning"
+
+    # the customer moves the slot: the morning proposal must not survive
+    await respond(
+        conversation,
+        "actually evening instead",
+        llm=make_llm({"intent": "reattempt", "slot": "evening", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=1.0,
+    )
+    assert conversation.proposal is None, "the old morning proposal is gone"
+
+    # a later "okay" cannot confirm the slot they just changed
+    turn = await respond(
+        conversation,
+        "okay go ahead",
+        llm=make_llm({"intent": "affirm", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=2.0,
+    )
+    assert turn.write is None, "no proposal, so nothing to confirm"
+
+
+@pytest.mark.anyio
+async def test_a_slot_without_a_day_asks_for_the_day():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1")
+
+    turn = await respond(
+        conversation,
+        "morning would be good",
+        llm=make_llm(
+            {"intent": "reattempt", "day_offset": 1, "slot": "morning", "language": "en"},
+            "ok",
+            calls,
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert conversation.proposal is None, "no day was named, so there is nothing to book"
+    assert turn.write is None
+
+
+@pytest.mark.anyio
+async def test_a_house_number_correction_voids_the_old_address_proposal():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1")
+
+    await respond(
+        conversation,
+        "12 Test Road, near Test Park, Bengaluru 560038",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+    assert conversation.proposal.payload["line1"] == "12 Test Road"
+
+    await respond(
+        conversation,
+        "wait change house number to 15",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=1.0,
+    )
+    # the revision is proposed again, for confirmation: the new house number and
+    # everything we already knew
+    assert conversation.proposal.payload["line1"] == "15 Test Road"
+    assert conversation.proposal.payload["landmark"] == "Test Park"
+    assert conversation.proposal.payload["pincode"] == "560038"
+
+    turn = await respond(
+        conversation,
+        "yes correct",
+        llm=make_llm({"intent": "affirm", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=2.0,
+    )
+    assert turn.write is not None
+    assert turn.write[1]["line1"] == "15 Test Road", "15 is what gets written, not 12"
+
+
+def test_a_city_correction_and_a_city_in_the_pincode_segment():
+    from app.address import parse_address
+
+    assert parse_address("No, Bengaluru not Hyderabad") == {"city": "Bengaluru"}
+    parsed = parse_address("near Test Park Bengaluru 560038")
+    assert parsed["city"] == "Bengaluru"
+    assert parsed["landmark"] == "Test Park"
+
+
+@pytest.mark.anyio
+async def test_a_customer_who_does_not_know_a_landmark_gets_a_human():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1", language="en")
+
+    turn = await respond(
+        conversation,
+        "214 Vignesh empire woraiyur 620003, I dont know any landmark",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert conversation.needs_human is True
+    assert conversation.handoff_reason == "address_landmark"
+    assert turn.needs_human is True
+    assert "?" not in turn.replies[0], "no question for a customer who cannot answer it"

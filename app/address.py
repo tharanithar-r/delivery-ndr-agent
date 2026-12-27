@@ -34,7 +34,7 @@ LANDMARK_SUFFIXES = (
     "அருகில்",
 )
 
-PINCODE_LABELS = ("pincode", "pin code", "pincode:", "pin", "पिनकोड", "பின்கோட்")
+PINCODE_LABELS = ("pincode", "pin code", "pincode:", "pin", "पिनकोड", "பின்கோட்", "பின்கோடு")
 
 # A segment that only announces the correction - "the address is wrong",
 # "address galat hai", "ghar ka number missing tha" - is not part of the street.
@@ -214,6 +214,13 @@ LABELLED_PINCODE_RE = re.compile(
 FILLER_WORDS = frozenset(
     {
         "sorry",
+        "no",
+        "not",
+        "है",
+        "हूँ",
+        "हूं",
+        "actually",
+        "wait",
         "माफ़",
         "माफ",
         "माफ़ी",
@@ -339,6 +346,44 @@ def _strip_lead(segment: str) -> str:
     return text.strip()
 
 
+NEGATIONS = ("no,", "no ", "not ", "actually ", "sorry,", "sorry ")
+
+
+def _city_in(text: str, any_window: bool = False) -> str:
+    """A city name in this text, ignoring a negated one after it.
+
+    "Bengaluru not Hyderabad" is a correction: the first city is the answer.
+    """
+    lowered = text.strip(" ,.-").lower()
+    if " not " in lowered:
+        lowered = lowered.split(" not ", 1)[0]
+    for prefix in NEGATIONS:
+        while lowered.startswith(prefix.strip()):
+            cut = len(prefix) if prefix.endswith(" ") else 1
+            lowered = lowered[cut:].strip()
+
+    # "Bengaluru 560038" - the pincode may share the segment with the city
+    stripped = re.sub(r"\d+", " ", lowered).strip()
+    for candidate in (lowered, stripped):
+        words = [w for w in re.split(r"\s+", candidate.strip(" ,.-")) if w]
+        if any_window:
+            for size in (2, 1):
+                for start in range(0, max(0, len(words) - size + 1)):
+                    window = " ".join(words[start : start + size])
+                    if window in CITY_NAMES:
+                        return window.title()
+        elif words and " ".join(words) in CITY_NAMES:
+            # "Delhi Road" is a street; "Bengaluru" is a city
+            return " ".join(words).title()
+    return ""
+
+
+HOUSE_FIX_RE = re.compile(
+    r"(?:house|flat|plot|door)\s*(?:no\.?|number|num|#)?\s*(?:to|is|=|:)?\s*(\d+[a-zA-Z]?)\b",
+    re.IGNORECASE,
+)
+
+
 def parse_address(text: str) -> dict[str, Any]:
     """Pull line1, landmark and pincode out of one message.
 
@@ -362,9 +407,16 @@ def parse_address(text: str) -> dict[str, Any]:
 
         lowered = segment.lower()
 
-        # the segment that carries the pincode is not a street line
+        # The segment that carries the pincode is not a street line - but it
+        # can also hold the landmark or the city ("near Test Park Bengaluru
+        # 560038"), so take the digits out and read the rest.
         if found.get("pincode") and found["pincode"] in segment:
-            continue
+            labelled_pincode = any(label in lowered for label in PINCODE_LABELS)
+            segment = segment.replace(found["pincode"], "").strip(" ,.-")
+            if not segment or labelled_pincode:
+                # "pincode 560038" / "பின்கோடு 560038": the digits were the segment
+                continue
+            lowered = segment.lower()
 
         prefix = next((m for m in LANDMARK_PREFIXES if lowered.startswith(m)), None)
         suffix = next((m for m in LANDMARK_SUFFIXES if lowered.endswith(m)), None)
@@ -376,6 +428,13 @@ def parse_address(text: str) -> dict[str, Any]:
             landmark = None
 
         if landmark is not None:
+            spoken = _city_in(landmark, any_window=True)
+            if spoken and spoken.lower() != landmark.strip().lower():
+                # "near Test Park Bengaluru" - the city is not part of the landmark
+                head = re.split(rf"\b{re.escape(spoken)}\b", landmark, flags=re.IGNORECASE)[0]
+                landmark = head.strip(" ,-")
+                if "city" not in found:
+                    found["city"] = spoken
             if landmark and "landmark" not in found:
                 found["landmark"] = landmark
             continue
@@ -387,9 +446,10 @@ def parse_address(text: str) -> dict[str, Any]:
                 found["city"] = city
             continue
 
-        if segment.strip(" ,.").lower() in CITY_NAMES:
+        city = _city_in(segment)
+        if city:
             if "city" not in found:
-                found["city"] = segment.strip(" ,.")
+                found["city"] = city
             continue
 
         if _looks_like_preamble(segment) or _is_filler(segment):
@@ -401,13 +461,18 @@ def parse_address(text: str) -> dict[str, Any]:
     # a landmark, or a segment with a house number or a street word. Without
     # this, "Main ghar pe nahi tha" reads as a street line and the model is
     # handed a placeholder instead of the customer's actual message.
-    strong = bool(found.get("pincode")) or "landmark" in found
+    fix = HOUSE_FIX_RE.search(text)
+    strong = bool(found.get("pincode")) or "landmark" in found or "city" in found or fix is not None
     if not strong:
         strong = any(_looks_like_street(segment) for segment in street)
     if not strong:
         return {}
 
-    if street:
+    if fix and not ({"pincode", "landmark", "city"} & set(found)):
+        # "wait change house number to 15" - a correction to an address we
+        # already hold, not a street line
+        found["house_number"] = fix.group(1)
+    elif street:
         found["line1"] = ", ".join(part for part in street if part)
 
     return found

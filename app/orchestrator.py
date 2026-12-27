@@ -8,6 +8,7 @@ FR-6.7  every reply passes the outbound guard before it leaves
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import date
@@ -20,12 +21,15 @@ from .agent import (
     Decision,
     Turn,
     extraction_messages,
+    hand_off,
+    names_a_day,
     parse_decision,
     route_decision,
     settle_language,
 )
 from .brands import Brand, config_for
 from .llm import LlmClient
+from .replies import say
 from .safety import Codes, from_model, guard_outbound, is_affirmative, is_stop, to_model
 from .tms import PincodeResult
 from .voice import rephrase
@@ -121,6 +125,22 @@ def opening_message(conversation: Conversation, context: dict[str, Any]) -> str:
 
 ADDRESS_TOKENS = ("__ADDR1__", "__LM1__")
 
+# "I don't know any landmark" - asking the same question again is a loop, and
+# FR-5.4 is the way out of it
+NO_LANDMARK_RE = re.compile(
+    r"(don'?t|do not|dont|no)\s+know[^.]{0,24}landmark"
+    r"|landmark[^.]{0,20}(nahi|nahin|नहीं|இல்லை|theriyathu|teriyathu)"
+    r"|no\s+landmark\b",
+    re.IGNORECASE,
+)
+
+
+def renumber(line1: str, number: str) -> str:
+    """Put a corrected house number at the front of the street line."""
+    if re.match(r"^\s*(?:no\.?\s*)?\d+[a-zA-Z]?", line1):
+        return re.sub(r"^\s*(?:no\.?\s*)?\d+[a-zA-Z]?", number, line1, count=1)
+    return f"{number}, {line1}"
+
 
 def redact_address(text: str, local: dict[str, Any]) -> str:
     """FR-6.1 swap the parsed address for placeholders before the model sees it."""
@@ -156,7 +176,9 @@ def with_local_address(
     """
     if not local:
         return decision
-    city = local.get("city") or (draft or {}).get("city") or (context or {}).get("city") or ""
+    # the customer's city, else one they gave earlier; never the shipment's
+    # city and never the model's guess - both wrote the wrong city in production
+    city = local.get("city") or (draft or {}).get("city") or ""
     return replace(
         decision,
         line1=local.get("line1") or decision.line1,
@@ -239,6 +261,12 @@ async def respond(
     # The model sees placeholders: it still classifies the turn, but the values
     # it would have extracted are the local ones.
     local = parse_address(text)
+    held = conversation.draft.get("line1") or ""
+    if not held and conversation.proposal is not None:
+        held = conversation.proposal.payload.get("line1", "")
+    if local.get("house_number") and not local.get("line1") and held:
+        # "change house number to 15" - renumber the address we already hold
+        local["line1"] = renumber(held, local["house_number"])
     hidden_text = redact_names(redact_address(text, local))
     masked, tokens = to_model(hidden_text)
 
@@ -249,6 +277,9 @@ async def respond(
         # turns in flight would otherwise bill each other's tokens
         usage.append(result)
     decision = restore_decision(parse_decision(result.text), tokens)
+    if decision.day_offset is not None and not names_a_day(text):
+        # the model likes to answer "tomorrow" for "morning would be good"
+        decision = replace(decision, day_offset=None)
     decision = with_local_address(decision, local, context, conversation.draft)
     if decision.language:
         # the customer's own words decide the language, not the shipment hint
@@ -276,6 +307,12 @@ async def respond(
     # new details - never about the ones they just corrected.
     revised = bool(local) and conversation.proposal is not None
     if revised:
+        # keep the rest of the address they already confirmed: a correction is
+        # a small edit, not a fresh form
+        for key in ("line1", "landmark", "city", "pincode"):
+            held = conversation.proposal.payload.get(key)
+            if held and not conversation.draft.get(key):
+                conversation.draft[key] = held
         conversation.proposal = None
         decision = replace(decision, intent="address_update")
     elif declined_affirm:
@@ -305,6 +342,19 @@ async def respond(
     turn = _apply_guard(replace(_enforce_brand(brand, turn), decision=decision))
     if declined_affirm:
         turn = replace(turn, refusal=Codes.CONFIRMATION_MISMATCH)
+
+    # the customer says they do not know a landmark: asking the same question
+    # again is a loop (FR-5.4 is the way out)
+    if turn.refusal is Codes.ADDRESS_INCOMPLETE and NO_LANDMARK_RE.search(text):
+        hand_off(conversation, "address_landmark")
+        return _apply_guard(
+            replace(
+                turn,
+                replies=[say("needs_human", conversation.language)],
+                needs_human=True,
+                status="needs_human",
+            )
+        )
 
     # the server decided; now let the model say it in the customer's own words
     if turn.write is not None and turn.write[0] == "opt_out":

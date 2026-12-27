@@ -320,6 +320,36 @@ CHANGE_TOKENS = (
 )
 
 
+# A yes that drags in another topic ("yes I have a question about my refund")
+# is not a confirmation of the proposal on the table.
+OFF_TOPIC_WORDS = frozenset(
+    {
+        "question",
+        "ask",
+        "asking",
+        "why",
+        "what",
+        "when",
+        "where",
+        "who",
+        "how",
+        "which",
+        "refund",
+        "discount",
+        "complaint",
+        "manager",
+        "human",
+        "otp",
+        "bill",
+        "invoice",
+        "price",
+        "cost",
+        "charge",
+        "warranty",
+    }
+)
+
+
 def is_affirmative(text: str) -> bool:
     """Did the customer's own words say yes?
 
@@ -331,6 +361,9 @@ def is_affirmative(text: str) -> bool:
         return False
     words = set(re.findall(r"[\w'\u0b80-\u0bff\u0900-\u097f]+", normalised))
     if any(neg in words or f" {neg} " in f" {normalised} " for neg in NEGATION_TOKENS):
+        return False
+    if "?" in normalised or (words & OFF_TOPIC_WORDS):
+        # "yes I have a question about my refund" is not a yes to the proposal
         return False
 
     # a pincode in the message means the customer is revising the details, not

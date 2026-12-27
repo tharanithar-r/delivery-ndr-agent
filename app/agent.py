@@ -320,6 +320,9 @@ def route_decision(
             conversation.draft["slot"] = decision.slot
         slot = conversation.draft.get("slot")
         if not conversation.draft.get("date") or slot not in SLOTS:
+            # the customer is changing the booking: the old proposal must not
+            # be there for a later "yes" to confirm
+            conversation.proposal = None
             return Turn([say("ask_when", conversation.language)], status="open")
         target = date.fromisoformat(conversation.draft["date"])
         refusal = check_reattempt_date(target, today)
@@ -359,6 +362,16 @@ def route_decision(
         )
 
     if intent == "address_update":
+        # A revision is not a confirmation: clear the pending address proposal
+        # so a later "yes correct" cannot write the address they just changed.
+        if conversation.proposal is not None and conversation.proposal.outcome == "address_update":
+            # a correction arrives after the address was proposed: keep what we
+            # already know so the revision is a small edit, not a fresh form
+            for key in ("line1", "landmark", "city", "pincode"):
+                held = conversation.proposal.payload.get(key)
+                if held and not conversation.draft.get(key):
+                    conversation.draft[key] = held
+        conversation.proposal = None
         # The customer often answers in pieces: the address first, then a
         # corrected pincode after we reject a truncated one. Keep what we
         # have already been told instead of re-asking for the whole thing.
@@ -711,6 +724,15 @@ ENGLISH_CUES = frozenset(
         "call",
         "office",
         "home",
+        "send",
+        "back",
+        "take",
+        "come",
+        "change",
+        "update",
+        "help",
+        "know",
+        "give",
         "can",
         "could",
         "would",
@@ -718,6 +740,60 @@ ENGLISH_CUES = frozenset(
     }
 )
 WORD = re.compile(r"[a-z]+")
+
+DAY_WORDS = frozenset(
+    {
+        "today",
+        "tomorrow",
+        "tmrw",
+        "tomorow",
+        "kal",
+        "aaj",
+        "parso",
+        "din",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "somvar",
+        "mangalvar",
+        "budhvar",
+        "guruvar",
+        "shukravar",
+        "shanivar",
+        "ravivar",
+        "naalaiku",
+        "naalai",
+        "naalaikku",
+        "innaiku",
+        "indru",
+        "இன்று",
+        "நாளை",
+        "आज",
+        "कल",
+        "परसों",
+    }
+)
+DATE_RE = re.compile(
+    r"\b\d{1,2}(?:st|nd|rd|th)\b"
+    r"|\b\d{1,2}[/-]\d{1,2}\b"
+    r"|\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b",
+    re.IGNORECASE,
+)
+
+
+def names_a_day(text: str) -> bool:
+    """Did the customer actually say a day? "morning would be good" did not."""
+    if DATE_RE.search(text or ""):
+        return True
+    lowered = (text or "").lower()
+    if set(WORD.findall(lowered)) & DAY_WORDS:
+        return True
+    return any(word in lowered for word in DAY_WORDS if not word.isascii())
 
 
 def _cue_language(text: str) -> str:
