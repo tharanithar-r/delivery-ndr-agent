@@ -40,7 +40,7 @@ def test_a_second_booking_on_the_same_awb_conflicts_instead_of_double_booking(wi
     assert row["status"] == "needs_human", "an unwritten booking is not a resolved conversation"
     assert row["outcome"] is None
 
-    events = [e["event"] for e in main.store().timeline("AWB1")]
+    events = [e["event"] for e in main.store().timeline("AWB1", main.tenant_of("test-key"))]
     assert "REATTEMPT_CONFLICT" in events
 
     metrics = client.get("/api/metrics").json()
@@ -68,5 +68,6 @@ def test_the_same_slot_twice_reconciles_rather_than_conflicting(wired):  # noqa:
     assert "Booked" in again.json()["messages"][0]["text"], "the same booking is not an error"
     assert wired.tms.fake.shipment["next_attempt"]["slot"] == "morning"
 
-    writes = [e for e in main.store().timeline("AWB1") if e["event"].startswith("WRITEBACK_")]
+    timeline = main.store().timeline("AWB1", main.tenant_of("test-key"))
+    writes = [e for e in timeline if e["event"].startswith("WRITEBACK_")]
     assert [w["event"] for w in writes] == ["WRITEBACK_APPLIED", "WRITEBACK_RECONCILED"]

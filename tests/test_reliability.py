@@ -363,7 +363,7 @@ def test_an_operator_can_release_a_handed_off_thread(wired, monkeypatch):  # noq
     assert row["status"] == "open"
     assert row["needs_human"] == 0
     assert row["handoff_reason"] is None
-    events = [event["event"] for event in main.store().timeline("AWB1")]
+    events = [event["event"] for event in main.store().timeline("AWB1", main.tenant_of("test-key"))]
     assert "RELEASED_TO_AGENT" in events
 
     # and the agent answers again

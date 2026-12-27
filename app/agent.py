@@ -273,6 +273,26 @@ def route_decision(
         proposal, refusal = consume(conversation, now=now)
         if proposal is None:
             return Turn([say("ask_again", conversation.language)], refusal=refusal, status="open")
+        if proposal.outcome == "reattempt":
+            # the window moves at midnight: a booking proposed yesterday may be
+            # out of it by the time the customer says yes
+            target = date.fromisoformat(proposal.payload["date"])
+            refusal = check_reattempt_date(target, today)
+            if refusal is not None:
+                conversation.proposal = None
+                alternative = suggest_valid_date(target, today)
+                return Turn(
+                    [
+                        say(
+                            "date_not_possible",
+                            conversation.language,
+                            day=day_label(target),
+                            alternative=day_label(alternative),
+                        )
+                    ],
+                    refusal=refusal,
+                    status="open",
+                )
         conversation.status = "resolved"
         return Turn(
             [_write_done(proposal, conversation.language)],
@@ -286,16 +306,21 @@ def route_decision(
 
     if intent == "reattempt":
         # The same accumulation applies: a customer may answer "which day?"
-        # and "which slot?" in two separate messages.
+        # and "which slot?" in two separate messages. The day is stored as an
+        # absolute date the moment it is heard: "tomorrow" said before IST
+        # midnight is still the next day after midnight, not the day after.
         if decision.day_offset is not None:
-            conversation.draft["day_offset"] = decision.day_offset
+            conversation.draft["date"] = resolve_date(decision.day_offset, today).isoformat()
+        elif conversation.draft.get("date") is None and conversation.draft.get("day_offset"):
+            conversation.draft["date"] = resolve_date(
+                conversation.draft["day_offset"], today
+            ).isoformat()
         if decision.slot in SLOTS:
             conversation.draft["slot"] = decision.slot
-        day_offset = conversation.draft.get("day_offset")
         slot = conversation.draft.get("slot")
-        if day_offset is None or slot not in SLOTS:
+        if not conversation.draft.get("date") or slot not in SLOTS:
             return Turn([say("ask_when", conversation.language)], status="open")
-        target = resolve_date(day_offset, today)
+        target = date.fromisoformat(conversation.draft["date"])
         refusal = check_reattempt_date(target, today)
         if refusal is not None:
             alternative = suggest_valid_date(target, today)

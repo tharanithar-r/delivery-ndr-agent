@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -192,3 +194,14 @@ def test_a_conversation_opened_before_the_brand_column_still_gets_one():
     store._migrate()
 
     assert store.conversation("legacy")["brand"] == "Wakefit"
+
+
+def test_the_console_offers_release_for_a_manual_takeover():
+    # the button used to render only for outage/handoff threads, so an operator
+    # who took a thread over by hand had no way to hand it back
+    source = (
+        Path(__file__).resolve().parent.parent / "frontend" / "src" / "pages" / "ConsolePage.tsx"
+    ).read_text()
+    squeezed = " ".join(source.split())
+    assert "conversation.human_takeover === 1" in squeezed
+    assert "Return to agent" in squeezed

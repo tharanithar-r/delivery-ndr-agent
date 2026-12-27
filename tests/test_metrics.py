@@ -92,3 +92,37 @@ def test_the_guardrails_page_is_served(monkeypatch):
     ).read_text()
     assert "Guardrails" in source
     assert "to_llm_context" in source
+
+
+def test_the_channel_cost_is_part_of_the_spend(monkeypatch):
+    # FR-5.6 model usage plus a flat per-message channel cost
+    monkeypatch.setenv("CHANNEL_COST_INR", "1.0")
+    store = Store()
+    store.open_conversation("c1", "AWB-1")
+    store.update_conversation("c1", status="resolved", outcome="reattempt")
+    store.add_usage("c1", "deepseek-flash", 420, 150, 0.05)
+    store.add_message("c1", "agent", "opening")
+    store.add_message("c1", "customer", "hello")
+    store.add_message("c1", "agent", "shall I book?")
+    store.add_message("c1", "ops", "a note from the desk")
+
+    metrics = store.metrics()
+
+    assert metrics["channel_cost_inr"] == pytest.approx(3.0), "three outbound messages"
+    assert metrics["model_cost_inr"] == pytest.approx(0.05)
+    assert metrics["cost_inr"] == pytest.approx(3.05)
+    assert metrics["cost_per_rescue_inr"] == pytest.approx(3.05)
+
+
+def test_the_channel_rate_has_a_documented_default(monkeypatch):
+    monkeypatch.delenv("CHANNEL_COST_INR", raising=False)
+    store = Store()
+
+    assert store.channel_cost_inr() == pytest.approx(0.10)
+
+
+def test_a_bad_channel_rate_falls_back_instead_of_breaking_metrics(monkeypatch):
+    monkeypatch.setenv("CHANNEL_COST_INR", "not-a-number")
+    store = Store()
+
+    assert store.channel_cost_inr() == pytest.approx(0.10)

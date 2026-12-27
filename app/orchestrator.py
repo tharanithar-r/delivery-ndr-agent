@@ -202,6 +202,7 @@ async def respond(
     today: date,
     now: float,
     pincode_lookup: PincodeLookup | None = None,
+    usage: list | None = None,
 ) -> Turn:
     """Handle one customer message and return what to say and what to write.
 
@@ -230,6 +231,10 @@ async def respond(
 
     messages = extraction_messages(context, conversation, masked, today=today, brand=brand)
     result = await llm.complete(messages, json_mode=True)
+    if usage is not None:
+        # FR-5.6 attributed per call, not by differencing a shared total: two
+        # turns in flight would otherwise bill each other's tokens
+        usage.append(result)
     decision = restore_decision(parse_decision(result.text), tokens)
     decision = with_local_address(decision, local)
     if decision.language:
@@ -290,6 +295,6 @@ async def respond(
 
     # the server decided; now let the model say it in the customer's own words
     secret = proposal_values(conversation)
-    turn = await rephrase(turn, conversation, llm=llm, brand=brand, hidden=secret)
+    turn = await rephrase(turn, conversation, llm=llm, brand=brand, hidden=secret, usage=usage)
     # FR-6.7 ... and the guard runs again on what it wrote
     return _apply_guard(turn)

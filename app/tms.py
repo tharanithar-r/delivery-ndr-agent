@@ -148,6 +148,20 @@ class RateLimiter:
         self._sleep = sleep
         self._next: dict[str, float] = {}
 
+    MAX_BUCKETS = 32
+
+    def _forget_idle(self, now: float, keep: str) -> None:
+        """Drop buckets whose interval has passed - they limit nothing.
+
+        A bucket still inside its interval is never touched, so an active key
+        keeps its pacing; only keys that have gone quiet are forgotten.
+        """
+        if len(self._next) <= self.MAX_BUCKETS:
+            return
+        for key, ready in list(self._next.items()):
+            if key != keep and ready <= now:
+                self._next.pop(key, None)
+
     async def acquire(self, key: str) -> None:
         while True:
             now = self._clock()
@@ -156,6 +170,7 @@ class RateLimiter:
                 # No await between the read and the write, so this is atomic
                 # in the event loop: two callers can never claim one slot.
                 self._next[key] = now + self.interval
+                self._forget_idle(now, key)
                 return
             # Re-read after sleeping. Another caller may have pushed the
             # bucket forward while this one waited, and a stale `ready`

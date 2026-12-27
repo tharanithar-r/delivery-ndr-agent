@@ -216,7 +216,7 @@ def test_stop_during_human_takeover_still_records_the_opt_out(wired):  # noqa: F
     row = main.store().conversation(cid)
     assert row["opted_out"] == 1
     assert row["outcome"] == "opt_out"
-    events = [event["event"] for event in main.store().timeline("AWB1")]
+    events = [event["event"] for event in main.store().timeline("AWB1", main.tenant_of("test-key"))]
     assert any(event.startswith("WRITEBACK_") for event in events), "the TMS opt-out was written"
 
 

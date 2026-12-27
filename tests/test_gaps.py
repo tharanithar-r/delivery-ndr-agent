@@ -52,7 +52,7 @@ def test_a_quiet_conversation_gets_exactly_one_reminder(wired):  # noqa: F811
     assert roles == ["agent", "agent"], "the opening and the one reminder"
     assert main.send_due_reminders(now=later) == 0, "never a second reminder"
 
-    events = [e["event"] for e in main.store().timeline("AWB1")]
+    events = [e["event"] for e in main.store().timeline("AWB1", main.tenant_of("test-key"))]
     assert "REMINDER_SENT" in events
 
 

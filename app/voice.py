@@ -104,6 +104,7 @@ async def rephrase(
     llm: LlmClient,
     brand: object | None = None,
     hidden: tuple[str, ...] = (),
+    usage: list | None = None,
 ) -> Turn:
     """Model wording for the decision, or the template when that goes wrong."""
     if not turn.replies:
@@ -129,6 +130,9 @@ async def rephrase(
         result = await llm.complete(messages, temperature=0.4, max_tokens=160)
     except LlmError:
         return turn
+    if usage is not None:
+        # FR-5.6 this call's tokens belong to the turn that made it
+        usage.append(result)
 
     text = _clean(result.text)
     if not usable(text, turn):

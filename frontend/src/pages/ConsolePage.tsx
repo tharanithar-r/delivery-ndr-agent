@@ -265,7 +265,8 @@ function Detail({
             {takeOverError}
           </Typography>
         )}
-        {conversation.opted_out !== 1 && conversation.handoff_reason && conversation.status === 'needs_human' && (
+        {conversation.opted_out !== 1 &&
+          (conversation.human_takeover === 1 || Boolean(conversation.handoff_reason)) && (
           <Button
             variant="outlined"
             color="inherit"

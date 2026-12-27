@@ -8,6 +8,7 @@ NFR-7   conversations and timelines survive a restart
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import statistics
 import threading
@@ -38,6 +39,7 @@ CREATE TABLE IF NOT EXISTS conversation (
     awb              TEXT NOT NULL,
     status           TEXT NOT NULL,
     language         TEXT,
+    tenant           TEXT,
     brand            TEXT,
     reason_code      TEXT,
     outcome          TEXT,
@@ -68,13 +70,12 @@ CREATE TABLE IF NOT EXISTS message (
 
 CREATE TABLE IF NOT EXISTS timeline_event (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant  TEXT NOT NULL DEFAULT '',
     awb     TEXT NOT NULL,
     event   TEXT NOT NULL,
     detail  TEXT NOT NULL DEFAULT '',
     at      TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS timeline_by_awb ON timeline_event (awb, id);
 
 CREATE INDEX IF NOT EXISTS message_by_conversation ON message (conversation_id, id);
 
@@ -101,6 +102,11 @@ NDR_COLUMNS = (
     "language_hint",
     "ingested_at",
 )
+
+
+# FR-5.6 the flat per-message channel cost. The brief does not name a rate, so
+# this is a documented default that deployment can override.
+DEFAULT_CHANNEL_COST_INR = 0.10
 
 
 def _now() -> str:
@@ -133,11 +139,40 @@ class Store:
             "draft": "TEXT",
             "handoff_reason": "TEXT",
             "brand": "TEXT",
+            "tenant": "TEXT",
         }
         present = {row["name"] for row in self._db.execute("PRAGMA table_info(conversation)")}
         for column, ddl in wanted.items():
             if column not in present:
                 self._db.execute(f"ALTER TABLE conversation ADD COLUMN {column} {ddl}")
+        timeline_columns = {
+            row["name"] for row in self._db.execute("PRAGMA table_info(timeline_event)")
+        }
+        if timeline_columns and "tenant" not in timeline_columns:
+            self._db.execute(
+                "ALTER TABLE timeline_event ADD COLUMN tenant TEXT NOT NULL DEFAULT ''"
+            )
+        if timeline_columns:
+            # an old database has the table but not the column, so the index is
+            # created here rather than in the schema script
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS timeline_by_tenant_awb "
+                "ON timeline_event (tenant, awb, id)"
+            )
+            # FR-4.3 legacy events are attributed only where the AWB belongs to
+            # exactly one tenant; anything else stays quarantined and unread
+            self._db.execute(
+                """UPDATE timeline_event
+                      SET tenant = (
+                            SELECT c.tenant FROM conversation c
+                             WHERE c.awb = timeline_event.awb AND c.tenant IS NOT NULL
+                          )
+                    WHERE tenant = ''
+                      AND (
+                            SELECT COUNT(DISTINCT c.tenant) FROM conversation c
+                             WHERE c.awb = timeline_event.awb AND c.tenant IS NOT NULL
+                          ) = 1"""
+            )
         if "brand" not in present:
             # FR-5.2 the brand filter needs its own column; older rows keep it
             # in the session context
@@ -166,19 +201,27 @@ class Store:
         row = self._db.execute("SELECT * FROM ndr_event WHERE awb = ?", (awb,)).fetchone()
         return dict(row) if row else None
 
-    def add_timeline(self, awb: str, event: str, detail: str = "") -> None:
+    def add_timeline(self, awb: str, event: str, detail: str = "", tenant: str = "") -> None:
         """FR-4.3 append-only. FR-6.2 the detail is masked before it lands."""
         with self._lock:
             self._db.execute(
-                "INSERT INTO timeline_event (awb, event, detail, at) VALUES (?,?,?,?)",
-                (awb, event, mask(detail), _now()),
+                "INSERT INTO timeline_event (tenant, awb, event, detail, at) VALUES (?,?,?,?,?)",
+                (tenant, awb, event, mask(detail), _now()),
             )
             self._db.commit()
 
-    def timeline(self, awb: str) -> list[dict[str, Any]]:
+    def timeline(self, awb: str, tenant: str = "") -> list[dict[str, Any]]:
+        """FR-4.3 one shipment's events, scoped to the tenant that owns it.
+
+        Two TMS keys can carry the same AWB, and their timelines must not mix.
+        A row that predates tenancy and cannot be attributed to one tenant
+        stays quarantined rather than showing up in everyone's history.
+        """
         rows = self._db.execute(
-            "SELECT event, detail, at FROM timeline_event WHERE awb = ? ORDER BY id",
-            (awb,),
+            """SELECT event, detail, at FROM timeline_event
+                WHERE awb = ? AND tenant = ?
+                ORDER BY id""",
+            (awb, tenant),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -219,15 +262,16 @@ class Store:
         language: str | None = None,
         reason_code: str | None = None,
         brand: str | None = None,
+        tenant: str | None = None,
         status: str = "open",
     ) -> None:
         """FR-5.1 the console lists conversations out of this table."""
         with self._lock:
             self._db.execute(
                 """INSERT OR IGNORE INTO conversation
-                       (id, awb, status, language, brand, reason_code, opened_at)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (conversation_id, awb, status, language, brand, reason_code, _now()),
+                       (id, awb, status, language, brand, tenant, reason_code, opened_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (conversation_id, awb, status, language, brand, tenant, reason_code, _now()),
             )
             self._db.commit()
 
@@ -258,9 +302,14 @@ class Store:
         when this call is the one that took it.
         """
         with self._lock:
+            # a thread that already reached its outcome stays resolved: an
+            # operator reading or answering it does not un-finish it
             cursor = self._db.execute(
                 """UPDATE conversation
-                      SET human_takeover = 1, needs_human = 1, status = 'needs_human'
+                      SET human_takeover = 1,
+                          needs_human = CASE WHEN status = 'resolved' THEN 0 ELSE 1 END,
+                          status = CASE WHEN status = 'resolved' THEN 'resolved'
+                                        ELSE 'needs_human' END
                     WHERE id = ? AND human_takeover = 0""",
                 (conversation_id,),
             )
@@ -318,9 +367,17 @@ class Store:
                 "SELECT opened_at, resolved_at FROM conversation WHERE resolved_at IS NOT NULL"
             )
         ]
-        cost = self._db.execute("SELECT COALESCE(SUM(cost_inr), 0) AS total FROM usage").fetchone()[
-            "total"
-        ]
+        model_cost = self._db.execute(
+            "SELECT COALESCE(SUM(cost_inr), 0) AS total FROM usage"
+        ).fetchone()["total"]
+
+        # FR-5.6 the flat per-message channel cost rides on top of the model
+        # spend: every message we send costs the same, whatever the model used
+        sent = self._db.execute(
+            "SELECT COUNT(*) AS n FROM message WHERE role IN ('agent', 'ops')"
+        ).fetchone()["n"]
+        channel_cost = sent * self.channel_cost_inr()
+        cost = model_cost + channel_cost
 
         return {
             "contacted": contacted,
@@ -329,8 +386,21 @@ class Store:
             "rescued_pct": round(100 * rescued / contacted, 1) if contacted else 0.0,
             "median_time_to_resolve_s": round(statistics.median(spans), 1) if spans else None,
             "cost_inr": round(cost, 4),
+            "model_cost_inr": round(model_cost, 4),
+            "channel_cost_inr": round(channel_cost, 4),
             "cost_per_rescue_inr": round(cost / rescued, 4) if rescued else None,
         }
+
+    def channel_cost_inr(self) -> float:
+        """FR-5.6 flat cost per outbound message, in rupees.
+
+        Configurable, because it is a commercial rate rather than a fact: set
+        CHANNEL_COST_INR to whatever the channel actually charges per message.
+        """
+        try:
+            return float(os.environ.get("CHANNEL_COST_INR", DEFAULT_CHANNEL_COST_INR))
+        except ValueError:
+            return DEFAULT_CHANNEL_COST_INR
 
     def save_session(
         self,

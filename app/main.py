@@ -8,6 +8,7 @@ NFR-10   a failed model call degrades to a holding message, it does not 500
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -77,6 +78,7 @@ _store: Store | None = None
 _llm: LlmClient | None = None
 _sessions: dict[str, Session] = {}
 _clients: dict[str, TmsClient] = {}
+MAX_CLIENTS = 32
 _locks: dict[str, asyncio.Lock] = {}
 _last_turn: dict[str, tuple[str, float, dict]] = {}
 
@@ -138,11 +140,38 @@ def _vault() -> Vault:
     return Vault.from_env()
 
 
+def tenant_of(api_key: str) -> str:
+    """FR-6.2 a stable id for a TMS key - the hash, never the key itself."""
+    return hashlib.sha256(api_key.encode()).hexdigest()[:16]
+
+
 def client_for(api_key: str) -> TmsClient:
-    """One client per TMS key, so the rate limit bucket is shared."""
-    if api_key not in _clients:
-        _clients[api_key] = TmsClient(api_key)
-    return _clients[api_key]
+    """One client per TMS key, so the rate limit bucket is shared.
+
+    The cache is bounded: an unbounded one would hold a client (and a socket)
+    for every key that ever called, which a long-running deployment cannot do.
+    Evicted clients are closed in the background; the rate limiter lives on the
+    shared limiter, so the bucket carries over.
+    """
+    client = _clients.pop(api_key, None)
+    if client is not None:
+        _clients[api_key] = client
+        return client
+
+    client = TmsClient(api_key)
+    _clients[api_key] = client
+    while len(_clients) > MAX_CLIENTS:
+        oldest_key = next(iter(_clients))
+        _close_later(_clients.pop(oldest_key))
+    return client
+
+
+def _close_later(client: TmsClient) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.create_task(client.aclose())
 
 
 def _session(conversation_id: str) -> Session | None:
@@ -215,15 +244,20 @@ def _persist(session: Session) -> None:
     )
 
 
-def _record_usage(conversation_id: str, before: tuple[float, float, float]) -> None:
-    """FR-5.6 attribute the tokens this turn spent to its conversation."""
-    totals = llm().totals
+def _record_usage(conversation_id: str, used: list) -> None:
+    """FR-5.6 attribute the tokens this turn spent to its conversation.
+
+    The completions report their own usage, so a second turn running at the
+    same time cannot leak its tokens into this one's bill.
+    """
+    if not used:
+        return
     store().add_usage(
         conversation_id,
         llm().model,
-        int(totals["prompt_tokens"] - before[0]),
-        int(totals["completion_tokens"] - before[1]),
-        totals["cost_inr"] - before[2],
+        sum(result.prompt_tokens for result in used),
+        sum(result.completion_tokens for result in used),
+        sum(result.cost_inr for result in used),
     )
 
 
@@ -287,7 +321,7 @@ def send_due_reminders(now: float | None = None) -> int:
         if text is None:
             continue
         store().add_message(row["id"], "agent", text, language=session.conversation.language)
-        store().add_timeline(row["awb"], "REMINDER_SENT", row["id"])
+        store().add_timeline(row["awb"], "REMINDER_SENT", row["id"], row.get("tenant") or "")
         store().update_conversation(
             row["id"], reminder_sent=1, reminder_sent_at=datetime.now().astimezone().isoformat()
         )
@@ -359,13 +393,15 @@ async def create_conversation(body: NewConversation) -> dict:
     _sessions[conversation.id] = session
 
     store().record_ndr(to_row(ndr))
-    store().add_timeline(conversation.awb, "CONVERSATION_OPENED", conversation.id)
+    tenant = tenant_of(body.tms_api_key)
+    store().add_timeline(conversation.awb, "CONVERSATION_OPENED", conversation.id, tenant)
     store().open_conversation(
         conversation.id,
         conversation.awb,
         language=conversation.language,
         reason_code=context.get("reason_code"),
         brand=context.get("brand"),
+        tenant=tenant,
     )
     _persist(session)
 
@@ -406,11 +442,12 @@ async def _record_opt_out(client: TmsClient, conversation: Conversation, session
     one leaves the thread in the human queue with the write still owed.
     """
     conversation.opted_out = True
+    tenant = tenant_of(client.api_key)
     try:
         result = await apply_write(client, conversation.awb, "opt_out", {})
     except (TmsError, ValueError) as exc:
         hand_off(conversation, "writeback")
-        store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
+        store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc), tenant)
         _persist(session)
         return False
 
@@ -420,6 +457,7 @@ async def _record_opt_out(client: TmsClient, conversation: Conversation, session
         conversation.awb,
         f"WRITEBACK_{result.status.upper()}",
         f"opt_out {result.idempotency_key[:12]}",
+        tenant,
     )
     _persist(session)
     return True
@@ -437,6 +475,7 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
 
     conversation = session.conversation
     client = client_for(session.api_key)
+    tenant = tenant_of(session.api_key)
 
     store().add_message(conversation_id, "customer", body.text, language=conversation.language)
     stored = store().conversation(conversation_id)
@@ -465,8 +504,7 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
     async def lookup(pincode: str):
         return await client.get_pincode(pincode)
 
-    totals = llm().totals
-    before = (totals["prompt_tokens"], totals["completion_tokens"], totals["cost_inr"])
+    used: list = []
 
     try:
         turn = await respond(
@@ -477,25 +515,26 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
             today=ist_today(),
             now=time.time(),
             pincode_lookup=lookup,
+            usage=used,
         )
     except LlmError:
         # NFR-10 degrade, don't crash the turn. The thread is handed to the
         # desk - status and flag together, so the console filter finds it and
         # the reminder loop (which only looks at open threads) leaves it alone.
         hand_off(conversation, "outage")
-        store().add_timeline(conversation.awb, "LLM_UNAVAILABLE", conversation.id)
+        store().add_timeline(conversation.awb, "LLM_UNAVAILABLE", conversation.id, tenant)
         store().add_message(
             conversation_id, "agent", HOLDING_MESSAGE, language=conversation.language
         )
         _persist(session)
-        _record_usage(conversation_id, before)
+        _record_usage(conversation_id, used)
         return {"messages": [{"text": HOLDING_MESSAGE}]}
 
-    _record_usage(conversation_id, before)
+    _record_usage(conversation_id, used)
     if turn.refusal is not None:
         # FR-10.4 the stable code the router returned, in the timeline the
         # console reads - the console has no other way to show it
-        store().add_timeline(conversation.awb, "REFUSED", str(turn.refusal))
+        store().add_timeline(conversation.awb, "REFUSED", str(turn.refusal), tenant)
     replies = list(turn.replies)
 
     if turn.write is not None:
@@ -511,7 +550,7 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
             except (TmsError, ValueError) as exc:
                 # FR-4.5 never report a failed write as success
                 hand_off(conversation, "writeback")
-                store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
+                store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc), tenant)
                 replies = [HOLDING_MESSAGE]
             else:
                 conversation.outcome = outcome
@@ -519,6 +558,7 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
                     conversation.awb,
                     f"WRITEBACK_{result.status.upper()}",
                     f"{outcome} {result.idempotency_key[:12]}",
+                    tenant,
                 )
                 if result.status == "conflict":
                     # another conversation already booked this shipment: nothing
@@ -526,7 +566,7 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
                     hand_off(conversation, "conflict")
                     conversation.outcome = None
                     store().add_timeline(
-                        conversation.awb, "REATTEMPT_CONFLICT", result.idempotency_key[:12]
+                        conversation.awb, "REATTEMPT_CONFLICT", result.idempotency_key[:12], tenant
                     )
                     replies = [HOLDING_MESSAGE]
 
@@ -609,7 +649,7 @@ def get_conversation(conversation_id: str) -> dict:
     return {
         "conversation": _public(row),
         "messages": store().messages(conversation_id),
-        "timeline": store().timeline(row["awb"]),
+        "timeline": store().timeline(row["awb"], row.get("tenant") or ""),
     }
 
 
@@ -624,7 +664,7 @@ def take_over(conversation_id: str) -> dict:
     if store().take_over(conversation_id):
         # only the call that actually took the thread logs the event, so two
         # operators clicking at once leave one takeover and one timeline entry
-        store().add_timeline(row["awb"], "HUMAN_TAKEOVER", conversation_id)
+        store().add_timeline(row["awb"], "HUMAN_TAKEOVER", conversation_id, row.get("tenant") or "")
     return {"conversation": _public(store().conversation(conversation_id))}
 
 
@@ -637,14 +677,17 @@ def release(conversation_id: str) -> dict:
     if _opted_out(row):
         raise HTTPException(status_code=409, detail="an opted-out customer stays opted out")
 
+    # handing a finished thread back to the agent leaves it finished: the
+    # outcome, the resolution stamp and the FR-5.5 numbers all still stand
+    finished = row["status"] == "resolved"
     store().update_conversation(
         conversation_id,
         human_takeover=0,
         needs_human=0,
         handoff_reason=None,
-        status="open",
+        status="resolved" if finished else "open",
     )
-    store().add_timeline(row["awb"], "RELEASED_TO_AGENT", conversation_id)
+    store().add_timeline(row["awb"], "RELEASED_TO_AGENT", conversation_id, row.get("tenant") or "")
     # drop the cached session so the next turn sees the released state
     _sessions.pop(conversation_id, None)
     return {"conversation": _public(store().conversation(conversation_id))}
@@ -660,11 +703,19 @@ def ops_reply(conversation_id: str, body: NewMessage) -> dict:
         # FR-6.4 nothing is said to a customer who opted out, by the agent or
         # by hand - and nothing about the thread changes either
         raise HTTPException(status_code=409, detail="this customer opted out")
+    # A reply on a thread that already reached its outcome is a late note: the
+    # desk owns it from here (FR-5.4), but the outcome, the resolution stamp
+    # and FR-5.5's numbers stay as they are - a human talking again does not
+    # un-rescue a parcel that was already booked.
+    finished = row["status"] == "resolved"
     store().update_conversation(
-        conversation_id, human_takeover=1, needs_human=1, status="needs_human"
+        conversation_id,
+        human_takeover=1,
+        needs_human=0 if finished else 1,
+        status="resolved" if finished else "needs_human",
     )
     store().add_message(conversation_id, "ops", body.text, language=row.get("language"))
-    store().add_timeline(row["awb"], "OPS_REPLY", conversation_id)
+    store().add_timeline(row["awb"], "OPS_REPLY", conversation_id, row.get("tenant") or "")
     return {"messages": store().messages(conversation_id)}
 
 
