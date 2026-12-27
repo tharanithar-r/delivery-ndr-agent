@@ -1,0 +1,12 @@
+.git
+.venv
+.state
+data
+evals
+docs
+frontend/node_modules
+frontend/dist
+tests
+.env
+*.md
+requirements.md
