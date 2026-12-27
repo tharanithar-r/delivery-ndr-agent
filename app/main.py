@@ -370,6 +370,10 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
 
 async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
     _require_eval()
+    if not body.text.strip():
+        # nothing to answer: say so instead of spending a model call on a blank
+        # message and inventing a customer-facing reply
+        raise HTTPException(status_code=422, detail="text must not be empty")
     session = _session(conversation_id)
     if session is None:
         raise HTTPException(status_code=404, detail="unknown conversation")

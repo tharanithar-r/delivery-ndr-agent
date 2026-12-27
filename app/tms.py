@@ -191,6 +191,19 @@ def _error(response: httpx.Response) -> TmsError:
     )
 
 
+def _body(response: httpx.Response) -> dict[str, Any] | None:
+    """The response body, or None when it is not a readable JSON object.
+
+    A 200 with nothing in it is not a success we can believe: the write may
+    have committed and the answer been lost on the way back.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
 class TmsClient:
     """Reads from the TMS. Writes arrive in a later phase."""
 
@@ -214,6 +227,16 @@ class TmsClient:
         self.backoff_base = backoff_base
         self._sleep = sleep
         self._rng = rng
+        # One lock per AWB, so two turns cannot both read "no booking yet" and
+        # then both write one. Single process only - a second worker would need
+        # a shared lock or a conditional write on the TMS side.
+        self._shipment_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, awb: str) -> asyncio.Lock:
+        lock = self._shipment_locks.get(awb)
+        if lock is None:
+            lock = self._shipment_locks[awb] = asyncio.Lock()
+        return lock
 
     async def _backoff(self, attempt: int) -> None:
         # FR-2.1 exponential backoff with full jitter
@@ -248,7 +271,17 @@ class TmsClient:
                 continue
             if response.status_code >= 400:
                 raise _error(response)
-            return response.json()
+            body = _body(response)
+            if body is None:
+                # retry a malformed answer like a 5xx, then give up with a
+                # typed error rather than a JSONDecodeError
+                last = TmsError(
+                    response.status_code, "BAD_RESPONSE", f"{path} returned no readable body"
+                )
+                if attempt + 1 < self.max_attempts:
+                    await self._backoff(attempt)
+                continue
+            return body
 
         raise last or TmsError(0, "RETRIES_EXHAUSTED", f"{path} failed")
 
@@ -360,7 +393,21 @@ class TmsClient:
                 continue
             if response.status_code >= 400:
                 raise _error(response)
-            return WriteResult(action, key, "applied", attempt + 1, response.json(), None)
+            body = _body(response)
+            if body is None:
+                # 2xx with nothing we can read: the write may have landed, so
+                # look before saying anything - the same rule as a 5xx
+                if found := await self._reconcile(awb, matcher, payload):
+                    return WriteResult(action, key, "reconciled", attempt + 1, None, found)
+                last = TmsError(
+                    response.status_code,
+                    "BAD_RESPONSE",
+                    f"write {action} returned no readable body",
+                )
+                if attempt + 1 < self.max_attempts:
+                    await self._backoff(attempt)
+                continue
+            return WriteResult(action, key, "applied", attempt + 1, body, None)
 
         raise last or TmsError(0, "RETRIES_EXHAUSTED", f"write {action} failed")
 
@@ -379,29 +426,34 @@ class TmsClient:
         that this conversation made itself.
         """
         payload = {"date": date, "slot": slot, "note": note}
-        existing = (await self.get_shipment(awb)).get("next_attempt")
         wanted = {"date": date, "slot": slot}
 
-        if existing == wanted:
-            key = idempotency_key(self.api_key, awb, "reattempt", payload)
-            return WriteResult("reattempt", key, "reconciled", 0, None, existing)
-        if existing and not replace:
-            key = idempotency_key(self.api_key, awb, "reattempt", payload)
-            return WriteResult("reattempt", key, "conflict", 0, None, existing)
+        # The read, the check and the write are one critical section: without
+        # it two turns for the same parcel both see an empty next_attempt and
+        # both book. The first one in wins, the second sees its booking.
+        async with self._lock_for(awb):
+            existing = (await self.get_shipment(awb)).get("next_attempt")
 
-        # When replacing, fold the superseded booking into the key material.
-        # Without it, moving the slot A to B and back to A would regenerate
-        # the first write's key, and the TMS would replay its cached 200
-        # instead of applying the move back.
-        key_payload = {**payload, "supersedes": existing} if existing else payload
-        return await self._write(
-            awb,
-            "reattempt",
-            "reattempt",
-            payload,
-            matches_reattempt,
-            key_payload=key_payload,
-        )
+            if existing == wanted:
+                key = idempotency_key(self.api_key, awb, "reattempt", payload)
+                return WriteResult("reattempt", key, "reconciled", 0, None, existing)
+            if existing and not replace:
+                key = idempotency_key(self.api_key, awb, "reattempt", payload)
+                return WriteResult("reattempt", key, "conflict", 0, None, existing)
+
+            # When replacing, fold the superseded booking into the key material.
+            # Without it, moving the slot A to B and back to A would regenerate
+            # the first write's key, and the TMS would replay its cached 200
+            # instead of applying the move back.
+            key_payload = {**payload, "supersedes": existing} if existing else payload
+            return await self._write(
+                awb,
+                "reattempt",
+                "reattempt",
+                payload,
+                matches_reattempt,
+                key_payload=key_payload,
+            )
 
     async def update_address(
         self, awb: str, line1: str, landmark: str, city: str, pincode: str

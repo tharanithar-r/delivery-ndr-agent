@@ -30,3 +30,5 @@ dist/
 
 data/
 requirements.md
+docs/testing-beyond-happy-path.md
+docs/testing-handover.md

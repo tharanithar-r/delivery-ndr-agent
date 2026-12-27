@@ -291,3 +291,20 @@ def test_a_turn_records_its_token_usage(wired):
     assert usage is not None
     assert usage["prompt_tokens"] > 0
     assert usage["cost_inr"] > 0
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\n\t "])
+def test_a_blank_message_is_rejected_before_any_model_call(wired, text):  # noqa: F811
+    # phase 4 report: blank text got a 200 and a customer-facing reply
+    client = wired(['{"intent": "unknown", "reply": "should never be written"}'])
+    created = client.post(
+        "/api/eval/conversations", json={"awb": "AWB1", "tms_api_key": "test-key"}
+    )
+    cid = created.json()["conversation_id"]
+
+    response = client.post(f"/api/eval/conversations/{cid}/messages", json={"text": text})
+
+    assert response.status_code == 422
+    assert "empty" in response.json()["detail"].lower()
+    messages = main.store().messages(cid)
+    assert [m["role"] for m in messages] == ["agent"], "only the opening message is stored"

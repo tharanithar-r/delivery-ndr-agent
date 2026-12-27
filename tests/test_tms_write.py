@@ -79,6 +79,8 @@ class FakeTms:
             return httpx.Response(200, json=self.shipments[awb])
         if mode == "lost-before-apply":
             raise httpx.ReadTimeout("response lost", request=request)
+        if mode == "empty-200-before-apply":
+            return httpx.Response(200, content=b"")
 
         self._apply(awb, endpoint, body)
         if key:
@@ -88,6 +90,8 @@ class FakeTms:
             raise httpx.ReadTimeout("response lost", request=request)
         if mode == "500-after-apply":
             return httpx.Response(500, json={"error": {"code": "INTERNAL"}})
+        if mode == "empty-200-after-apply":
+            return httpx.Response(200, content=b"")
         return httpx.Response(200, json=self.shipments[awb])
 
 
@@ -317,3 +321,74 @@ async def test_a_rejected_write_raises_and_is_not_retried():
     assert caught.value.status == 422
     assert caught.value.code == "SUNDAY"
     assert len(tms.posts) == 1
+
+
+@pytest.mark.anyio
+async def test_two_concurrent_reattempts_for_one_parcel_cannot_both_book():
+    # P0 from the phase 3 report: both callers read an empty next_attempt and
+    # both write. The await in the handler is what lets the reads overlap.
+    import asyncio
+
+    tms = FakeTms()
+    tms.seed("A1")
+
+    async def handler(request):
+        await asyncio.sleep(0)
+        return tms.handler(request)
+
+    client = make_client(handler)
+    first, second = await asyncio.gather(
+        client.reattempt("A1", "2026-12-28", "morning"),
+        client.reattempt("A1", "2026-12-28", "evening"),
+    )
+
+    assert len(tms.posts) == 1, "one parcel, one booking"
+    assert sorted([first.status, second.status]) == ["applied", "conflict"]
+    assert tms.events("A1").count("REATTEMPT_SCHEDULED") == 1
+    assert tms.shipments["A1"]["next_attempt"]["slot"] == "morning"
+
+
+@pytest.mark.anyio
+async def test_a_committed_write_with_an_empty_body_is_reconciled():
+    tms = FakeTms()
+    tms.seed("A1")
+    tms.modes = ["empty-200-after-apply"]
+    client = make_client(tms.handler)
+
+    result = await client.confirm_rto("A1", "customer refused")
+
+    assert result.status == "reconciled"
+    assert len(tms.posts) == 1, "the read-back settled it, no second POST"
+    assert tms.shipments["A1"]["status"] == "RTO_CONFIRMED"
+
+
+@pytest.mark.anyio
+async def test_an_uncommitted_write_with_an_empty_body_retries_then_raises():
+    tms = FakeTms()
+    tms.seed("A1")
+    tms.modes = ["empty-200-before-apply"] * 4
+    client = make_client(tms.handler)
+
+    with pytest.raises(TmsError) as caught:
+        await client.confirm_rto("A1", "customer refused")
+
+    assert caught.value.code == "BAD_RESPONSE"
+    assert len(tms.posts) == 4, "retried with the same key, then gave up"
+    keys = {post.headers["idempotency-key"] for post in tms.posts}
+    assert len(keys) == 1, "every retry carried the same idempotency key"
+
+
+@pytest.mark.anyio
+async def test_a_malformed_get_body_is_a_typed_error_not_a_decode_error():
+    tms = FakeTms()
+    tms.seed("A1")
+
+    def handler(request):
+        return httpx.Response(200, content=b"")
+
+    client = make_client(handler)
+
+    with pytest.raises(TmsError) as caught:
+        await client.get_shipment("A1")
+
+    assert caught.value.code == "BAD_RESPONSE"
