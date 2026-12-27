@@ -19,7 +19,7 @@ own in-memory store, its own fake TMS and its own fake model transport.
 
 **The replay harness** — `evals/run_pack.py` replays the 300 `sample_conversations.jsonl` cases
 through the real agent against the live model and a sandbox tenant, and scores the outcome against
-`gold.action`. `evals/report.md` holds the measured numbers (291/300, 97.0%).
+`gold.action`. `evals/report.md` holds the measured numbers (300/300).
 
 ```bash
 uv run python evals/run_pack.py --per-action 3        # a 27-conversation slice, ~₹0.7

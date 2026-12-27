@@ -463,3 +463,78 @@ async def test_concurrent_turns_attribute_their_own_usage(wired, monkeypatch):  
 
     per_conversation = {row["conversation_id"]: row["prompt_tokens"] for row in rows}
     assert per_conversation == {first: 2000, second: 2000}
+
+
+# --- the truncated-pincode flow in Hindi and Tamil --------------------------
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "line1", "landmark", "pincode"),
+    [
+        (
+            "முகவரி தவறு. Plot 9, Lane 4, Shivaji Colony, Government school அருகில், பின்கோடு 800",
+            "மன்னிக்கவும், 641012",
+            "Plot 9, Lane 4, Shivaji Colony",
+            "Government school",
+            "641012",
+        ),
+        (
+            "पता गलत है। House 14, 2nd Cross, Kamaraj Nagar, Hanuman temple के पास, पिनकोड 22",
+            "माफ़ कीजिए, 226010 है",
+            "House 14, 2nd Cross, Kamaraj Nagar",
+            "Hanuman temple",
+            "226010",
+        ),
+    ],
+)
+def test_a_short_pincode_is_refused_and_the_correction_keeps_the_address(
+    first, second, line1, landmark, pincode
+):
+    from app.address import parse_address
+
+    opening = parse_address(first)
+    assert opening["line1"] == line1, "the pincode label is not part of the street"
+    assert opening["landmark"] == landmark
+    assert opening["pincode"] != pincode and len(opening["pincode"]) < 6
+
+    fix = parse_address(second)
+    assert fix == {"pincode": pincode}, "an apology word is not a street line"
+
+
+@pytest.mark.anyio
+async def test_the_three_turn_pincode_correction_ends_in_a_proposal():
+    from test_voice import make_llm
+
+    conversation = Conversation(id="C1", awb="AWB1")
+    calls: list = []
+
+    # a truncated pincode is refused, the address stays in the draft
+    turn = await respond(
+        conversation,
+        "माफ़ कीजिए, पता गलत है। House 14, 2nd Cross, Kamaraj Nagar, Hanuman temple के पास, पिनकोड 22",
+        llm=make_llm({"intent": "address_update", "language": "hi", "pincode": "22"}, "ok", calls),
+        context=CONTEXT,
+        today=date(2026, 12, 28),
+        now=0.0,
+    )
+    assert turn.refusal is Codes.PINCODE_INVALID
+    assert conversation.draft["line1"] == "House 14, 2nd Cross, Kamaraj Nagar"
+
+    # the corrected pincode alone completes it
+    turn = await respond(
+        conversation,
+        "माफ़ कीजिए, 226010 है",
+        llm=make_llm({"intent": "address_update", "language": "hi"}, "ok", calls),
+        context=CONTEXT,
+        today=date(2026, 12, 28),
+        now=1.0,
+    )
+    assert turn.refusal is None
+    assert conversation.proposal is not None
+    payload = conversation.proposal.payload
+    assert payload == {
+        "line1": "House 14, 2nd Cross, Kamaraj Nagar",
+        "landmark": "Hanuman temple",
+        "city": "",
+        "pincode": "226010",
+    }

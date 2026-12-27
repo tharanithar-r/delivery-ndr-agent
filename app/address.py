@@ -80,10 +80,30 @@ STREET_WORDS = (
 
 PINCODE_RE = re.compile(r"\b(\d{5,6})\b")
 
+# "பின்கோடு 800" - a pincode the customer cut short. The label says it is the
+# pincode whatever the digit count, so the digits are read (and then refused
+# as invalid) instead of being left inside the street line.
+LABELLED_PINCODE_RE = re.compile(
+    r"(?:pincode|pin\s*code|pin|पिनकोड|பின்கோடு|பின்கோடு)\D{0,3}(\d{1,6})", re.IGNORECASE
+)
+
 # A segment made only of these is chat, not a street line ("Sorry", "Yes, correct").
 FILLER_WORDS = frozenset(
     {
         "sorry",
+        "माफ़",
+        "माफ",
+        "माफ़ी",
+        "माफी",
+        "कीजिए",
+        "क्षमा",
+        "करें",
+        "कृपया",
+        "मन्निक्कवुम",
+        "மன்னிக்கவும்",
+        "மன்னிக்க",
+        "க்ஷமிக்கவும்",
+        "தயவுசெய்து",
         "ok",
         "okay",
         "thanks",
@@ -207,7 +227,7 @@ def parse_address(text: str) -> dict[str, Any]:
 
     found: dict[str, Any] = {}
 
-    pincode_match = list(PINCODE_RE.finditer(text))
+    pincode_match = list(PINCODE_RE.finditer(text)) or list(LABELLED_PINCODE_RE.finditer(text))
     if pincode_match:
         found["pincode"] = pincode_match[-1].group(1)
 
