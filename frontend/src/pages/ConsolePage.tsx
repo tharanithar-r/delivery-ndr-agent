@@ -197,6 +197,12 @@ function Detail({
     }
   }
 
+  const releaseToAgent = async () => {
+    await api.release(id)
+    await refresh()
+    onChanged()
+  }
+
   if (!data) {
     return (
       <Box sx={{ p: 2 }}>
@@ -259,7 +265,17 @@ function Detail({
             {takeOverError}
           </Typography>
         )}
-        {!conversation.human_takeover && (
+        {conversation.opted_out !== 1 && conversation.handoff_reason && conversation.status === 'needs_human' && (
+          <Button
+            variant="outlined"
+            color="inherit"
+            onClick={releaseToAgent}
+            sx={{ borderColor: 'divider', flex: 'none' }}
+          >
+            Return to agent
+          </Button>
+        )}
+        {conversation.opted_out !== 1 && !conversation.human_takeover && (
           <Button
             variant="outlined"
             color="inherit"
@@ -322,6 +338,11 @@ function Detail({
       )}
 
       <Box sx={{ borderTop: '1px solid', borderColor: 'divider' }}>
+        {conversation.opted_out === 1 ? (
+          <Typography sx={{ px: 2, py: 1.5, fontSize: 12, color: 'text.secondary' }}>
+            This customer opted out — no messages can be sent on this thread.
+          </Typography>
+        ) : (
         <Stack
           direction={{ xs: 'column', sm: 'row' }}
           spacing={1}
@@ -343,6 +364,7 @@ function Detail({
             Send
           </Button>
         </Stack>
+        )}
       </Box>
     </Box>
   )

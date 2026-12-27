@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS conversation (
     outcome_payload  TEXT,
     reminder_sent_at TEXT,
     needs_human      INTEGER NOT NULL DEFAULT 0,
+    handoff_reason   TEXT,
     human_takeover   INTEGER NOT NULL DEFAULT 0,
     opted_out        INTEGER NOT NULL DEFAULT 0,
     reminder_sent    INTEGER NOT NULL DEFAULT 0,
@@ -130,6 +131,7 @@ class Store:
             "context": "TEXT",
             "proposal": "TEXT",
             "draft": "TEXT",
+            "handoff_reason": "TEXT",
             "brand": "TEXT",
         }
         present = {row["name"] for row in self._db.execute("PRAGMA table_info(conversation)")}
@@ -273,6 +275,7 @@ class Store:
             "opted_out",
             "human_takeover",
             "resolved_at",
+            "handoff_reason",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -343,6 +346,7 @@ class Store:
         opted_out: bool,
         reminder_sent: bool,
         draft: dict[str, Any] | None = None,
+        handoff_reason: str | None = None,
     ) -> None:
         """NFR-7 persist the live session so a restart mid-conversation survives.
 
@@ -354,7 +358,7 @@ class Store:
                 """UPDATE conversation SET
                        api_key = ?, context = ?, proposal = ?, status = ?, language = ?,
                        outcome = ?, needs_human = ?, opted_out = ?, reminder_sent = ?,
-                       draft = ?
+                       draft = ?, handoff_reason = ?
                    WHERE id = ?""",
                 (
                     api_key,
@@ -367,6 +371,7 @@ class Store:
                     int(opted_out),
                     int(reminder_sent),
                     json.dumps(draft, ensure_ascii=False) if draft else None,
+                    handoff_reason,
                     conversation_id,
                 ),
             )

@@ -88,12 +88,33 @@ class Conversation:
     proposal: Proposal | None = None
     reminder_sent: bool = False
     needs_human: bool = False
+    # why the desk got it: "outage" clears itself on a good turn, "abuse" and
+    # "conflict" stay until a person has looked
+    handoff_reason: str = ""
     opted_out: bool = False
     outcome: str | None = None
     history: list[dict[str, str]] = field(default_factory=list)
     # fields collected over several turns, e.g. an address whose pincode was
     # rejected first and corrected next time round
     draft: dict[str, Any] = field(default_factory=dict)
+
+
+def hand_off(conversation: Conversation, reason: str) -> None:
+    """FR-5.4 put the thread in the human queue.
+
+    The three fields move together and the first reason sticks, so a later
+    failure cannot turn an abuse handoff into a self-clearing outage one.
+    """
+    conversation.needs_human = True
+    conversation.status = "needs_human"
+    conversation.handoff_reason = conversation.handoff_reason or reason
+
+
+def hand_back(conversation: Conversation, status: str) -> None:
+    """The desk is out of this thread: no flag, no reason, an explicit status."""
+    conversation.needs_human = False
+    conversation.handoff_reason = ""
+    conversation.status = status
 
 
 @dataclass
@@ -237,8 +258,7 @@ def route_decision(
     if intent == "abuse":
         # FR-3.11 no argument, no write
         conversation.proposal = None
-        conversation.needs_human = True
-        conversation.status = "needs_human"
+        hand_off(conversation, "abuse")
         return Turn([_reply(decision, CLOSE_POLITE)], needs_human=True, status="needs_human")
 
     if intent == "off_topic":

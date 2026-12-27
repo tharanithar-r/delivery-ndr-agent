@@ -166,7 +166,9 @@ class LlmClient:
                     headers={"Authorization": f"Bearer {self.api_key}"},
                 )
             except httpx.TransportError as exc:
-                last = exc
+                # NFR-10 a transport failure is the same thing to the caller as
+                # a 5xx: the adapter never lets an httpx error out
+                last = LlmError(0, f"{type(exc).__name__}: {exc}")
                 if attempt + 1 < self.max_attempts:
                     await self._backoff(attempt)
                 continue
@@ -206,7 +208,7 @@ class LlmClient:
             self.totals["cost_inr"] += result.cost_inr
             return result
 
-        raise last or LlmError(0, "retries exhausted")
+        raise last if isinstance(last, LlmError) else LlmError(0, "retries exhausted")
 
     async def aclose(self) -> None:
         await self._http.aclose()

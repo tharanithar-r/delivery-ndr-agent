@@ -10,6 +10,7 @@ export interface Conversation {
   brand: string | null
   needs_human: number
   human_takeover: number
+  handoff_reason?: string | null
   opted_out: number
   reminder_sent: number
   opened_at: string
@@ -107,6 +108,8 @@ export const api = {
     ),
 
   takeover: (id: string) => post<{ conversation: Conversation }>(`/api/conversations/${id}/takeover`),
+
+  release: (id: string) => post<{ conversation: Conversation }>(`/api/conversations/${id}/release`),
 
   reply: (id: string, text: string) =>
     post<{ messages: Message[] }>(`/api/conversations/${id}/reply`, { text }),

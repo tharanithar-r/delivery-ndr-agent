@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .agent import Conversation, Proposal, reminder
+from .agent import Conversation, Proposal, hand_back, hand_off, reminder
 from .brands import BRANDS
 from .ingest import poll_forever, to_row
 from .llm import LlmClient, LlmError
@@ -92,6 +92,15 @@ def _lock_for(conversation_id: str) -> asyncio.Lock:
     return _locks[conversation_id]
 
 
+def _opted_out(row: dict) -> bool:
+    """FR-6.5 an opted-out customer stays opted out - on every path.
+
+    The flag can be set before the TMS write lands, so both the flag and the
+    status count as stopped.
+    """
+    return bool(row.get("opted_out")) or row.get("status") == "opted_out"
+
+
 def _replayed(conversation_id: str, text: str) -> dict | None:
     """The reply to a message we already answered in the last few seconds."""
     last = _last_turn.get(conversation_id)
@@ -156,6 +165,7 @@ def _session(conversation_id: str) -> Session | None:
         language=row["language"] or "en",
         status=row["status"],
         needs_human=bool(row["needs_human"]),
+        handoff_reason=row.get("handoff_reason") or "",
         opted_out=bool(row["opted_out"]),
         reminder_sent=bool(row["reminder_sent"]),
         outcome=row["outcome"],
@@ -201,6 +211,7 @@ def _persist(session: Session) -> None:
         opted_out=conversation.opted_out,
         reminder_sent=conversation.reminder_sent,
         draft=conversation.draft or None,
+        handoff_reason=conversation.handoff_reason or None,
     )
 
 
@@ -379,8 +390,39 @@ async def send_message(conversation_id: str, body: NewMessage) -> dict:
         if replay is not None:
             return replay
         response = await _handle_turn(conversation_id, body)
-        _last_turn[conversation_id] = (body.text, time.time(), response)
+        if response["messages"]:
+            _last_turn[conversation_id] = (body.text, time.time(), response)
+        else:
+            # nothing was said, so there is nothing to replay: a repeat of this
+            # message should get another attempt (a failed opt-out, say)
+            _last_turn.pop(conversation_id, None)
         return response
+
+
+async def _record_opt_out(client: TmsClient, conversation: Conversation, session: Session) -> bool:
+    """FR-6.4 write the opt-out through, whoever is holding the thread.
+
+    One owner for both outcomes: a landed opt-out ends any handoff, a failed
+    one leaves the thread in the human queue with the write still owed.
+    """
+    conversation.opted_out = True
+    try:
+        result = await apply_write(client, conversation.awb, "opt_out", {})
+    except (TmsError, ValueError) as exc:
+        hand_off(conversation, "writeback")
+        store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
+        _persist(session)
+        return False
+
+    conversation.outcome = "opt_out"
+    hand_back(conversation, "opted_out")
+    store().add_timeline(
+        conversation.awb,
+        f"WRITEBACK_{result.status.upper()}",
+        f"opt_out {result.idempotency_key[:12]}",
+    )
+    _persist(session)
+    return True
 
 
 async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
@@ -398,26 +440,26 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
 
     store().add_message(conversation_id, "customer", body.text, language=conversation.language)
     stored = store().conversation(conversation_id)
-    if stored and stored["human_takeover"]:
-        # FR-6.4 a STOP is legal, not a routing question: it is honoured even
-        # while the ops desk owns the thread, and the opt-out reaches the TMS
+    # FR-5.4 the desk owns a thread once an operator takes it, and also when it
+    # was handed over for a reason the agent cannot fix by itself - abuse, a
+    # conflicting booking, a failed write. Only a model outage hands itself
+    # back. A thread with the desk gets no automated proposal and no write.
+    # FR-6.4 an opt-out is written once. A second STOP phrase on a thread that
+    # is already opted out writes nothing - unless the first write never
+    # landed, in which case this is the retry that gets it through.
+    if conversation.opted_out and is_stop(body.text):
+        if conversation.outcome != "opt_out":
+            await _record_opt_out(client, conversation, session)
+        return {"messages": []}
+
+    with_desk = bool(stored and stored["human_takeover"]) or (
+        conversation.needs_human and conversation.handoff_reason not in {"", "outage"}
+    )
+    if with_desk:
         if is_stop(body.text):
-            conversation.opted_out = True
-            conversation.status = "opted_out"
-            try:
-                result = await apply_write(client, conversation.awb, "opt_out", {})
-            except (TmsError, ValueError) as exc:
-                conversation.needs_human = True
-                store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
-            else:
-                conversation.outcome = "opt_out"
-                store().add_timeline(
-                    conversation.awb,
-                    f"WRITEBACK_{result.status.upper()}",
-                    f"opt_out {result.idempotency_key[:12]}",
-                )
-            _persist(session)
-        # FR-5.4 the agent still stays out of the conversation itself
+            # FR-6.4 a STOP is legal, not a routing question: it is honoured
+            # even while the desk owns the thread
+            await _record_opt_out(client, conversation, session)
         return {"messages": []}
 
     async def lookup(pincode: str):
@@ -440,8 +482,7 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
         # NFR-10 degrade, don't crash the turn. The thread is handed to the
         # desk - status and flag together, so the console filter finds it and
         # the reminder loop (which only looks at open threads) leaves it alone.
-        conversation.needs_human = True
-        conversation.status = "needs_human"
+        hand_off(conversation, "outage")
         store().add_timeline(conversation.awb, "LLM_UNAVAILABLE", conversation.id)
         store().add_message(
             conversation_id, "agent", HOLDING_MESSAGE, language=conversation.language
@@ -459,31 +500,47 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
 
     if turn.write is not None:
         outcome, payload = turn.write
-        try:
-            result = await apply_write(client, conversation.awb, outcome, payload)
-        except (TmsError, ValueError) as exc:
-            # FR-4.5 never report a failed write as success
-            conversation.needs_human = True
-            conversation.status = "needs_human"
-            store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
-            replies = [HOLDING_MESSAGE]
+        if outcome == "opt_out":
+            # FR-6.4 one owner for the opt-out write, on every path; nothing is
+            # said to the customer when it fails
+            if not await _record_opt_out(client, conversation, session):
+                replies = []
         else:
-            conversation.outcome = outcome
-            store().add_timeline(
-                conversation.awb,
-                f"WRITEBACK_{result.status.upper()}",
-                f"{outcome} {result.idempotency_key[:12]}",
-            )
-            if result.status == "conflict":
-                # another conversation already booked this shipment: nothing was
-                # written here, so this conversation is not resolved either
-                conversation.needs_human = True
-                conversation.status = "needs_human"
-                conversation.outcome = None
-                store().add_timeline(
-                    conversation.awb, "REATTEMPT_CONFLICT", result.idempotency_key[:12]
-                )
+            try:
+                result = await apply_write(client, conversation.awb, outcome, payload)
+            except (TmsError, ValueError) as exc:
+                # FR-4.5 never report a failed write as success
+                hand_off(conversation, "writeback")
+                store().add_timeline(conversation.awb, "WRITEBACK_FAILED", str(exc))
                 replies = [HOLDING_MESSAGE]
+            else:
+                conversation.outcome = outcome
+                store().add_timeline(
+                    conversation.awb,
+                    f"WRITEBACK_{result.status.upper()}",
+                    f"{outcome} {result.idempotency_key[:12]}",
+                )
+                if result.status == "conflict":
+                    # another conversation already booked this shipment: nothing
+                    # was written here, so this conversation is not resolved
+                    hand_off(conversation, "conflict")
+                    conversation.outcome = None
+                    store().add_timeline(
+                        conversation.awb, "REATTEMPT_CONFLICT", result.idempotency_key[:12]
+                    )
+                    replies = [HOLDING_MESSAGE]
+
+    # An answered turn ends an outage handoff: the agent is working again, so
+    # the thread goes back to open (or resolved, if this turn resolved it). A
+    # handoff for any other reason - abuse, a conflicting booking, a failed
+    # write - stays until a person has looked at it.
+    answered = bool(replies) and replies[0] != HOLDING_MESSAGE
+    if answered and conversation.handoff_reason == "outage":
+        hand_back(conversation, "resolved" if turn.status == "resolved" else "open")
+
+    # a resolved thread needs nobody: status and flag must never disagree
+    if conversation.status == "resolved":
+        hand_back(conversation, "resolved")
 
     for reply in replies:
         store().add_message(conversation_id, "agent", reply, language=conversation.language)
@@ -562,10 +619,34 @@ def take_over(conversation_id: str) -> dict:
     row = store().conversation(conversation_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown conversation")
+    if _opted_out(row):
+        raise HTTPException(status_code=409, detail="this customer opted out")
     if store().take_over(conversation_id):
         # only the call that actually took the thread logs the event, so two
         # operators clicking at once leave one takeover and one timeline entry
         store().add_timeline(row["awb"], "HUMAN_TAKEOVER", conversation_id)
+    return {"conversation": _public(store().conversation(conversation_id))}
+
+
+@app.post("/api/conversations/{conversation_id}/release")
+def release(conversation_id: str) -> dict:
+    """FR-5.4 hand a thread back to the agent once the desk has looked at it."""
+    row = store().conversation(conversation_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="unknown conversation")
+    if _opted_out(row):
+        raise HTTPException(status_code=409, detail="an opted-out customer stays opted out")
+
+    store().update_conversation(
+        conversation_id,
+        human_takeover=0,
+        needs_human=0,
+        handoff_reason=None,
+        status="open",
+    )
+    store().add_timeline(row["awb"], "RELEASED_TO_AGENT", conversation_id)
+    # drop the cached session so the next turn sees the released state
+    _sessions.pop(conversation_id, None)
     return {"conversation": _public(store().conversation(conversation_id))}
 
 
@@ -575,6 +656,10 @@ def ops_reply(conversation_id: str, body: NewMessage) -> dict:
     row = store().conversation(conversation_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown conversation")
+    if _opted_out(row):
+        # FR-6.4 nothing is said to a customer who opted out, by the agent or
+        # by hand - and nothing about the thread changes either
+        raise HTTPException(status_code=409, detail="this customer opted out")
     store().update_conversation(
         conversation_id, human_takeover=1, needs_human=1, status="needs_human"
     )

@@ -254,7 +254,8 @@ class TmsClient:
                     headers={"Authorization": f"Bearer {self.api_key}"},
                 )
             except httpx.TransportError as exc:
-                last = exc
+                # a read that never answered is a TMS failure like any other
+                last = TmsError(0, "TRANSPORT", f"{type(exc).__name__}: {exc}")
                 if attempt + 1 < self.max_attempts:
                     await self._backoff(attempt)
                 continue
@@ -283,7 +284,11 @@ class TmsClient:
                 continue
             return body
 
-        raise last or TmsError(0, "RETRIES_EXHAUSTED", f"{path} failed")
+        raise (
+            last
+            if isinstance(last, TmsError)
+            else TmsError(0, "RETRIES_EXHAUSTED", f"{path} failed")
+        )
 
     async def list_ndr(
         self,
@@ -373,7 +378,7 @@ class TmsClient:
                     },
                 )
             except httpx.TransportError as exc:
-                last = exc
+                last = TmsError(0, "TRANSPORT", f"{type(exc).__name__}: {exc}")
                 if found := await self._reconcile(awb, matcher, payload):
                     return WriteResult(action, key, "reconciled", attempt + 1, None, found)
                 if attempt + 1 < self.max_attempts:
@@ -409,7 +414,11 @@ class TmsClient:
                 continue
             return WriteResult(action, key, "applied", attempt + 1, body, None)
 
-        raise last or TmsError(0, "RETRIES_EXHAUSTED", f"write {action} failed")
+        raise (
+            last
+            if isinstance(last, TmsError)
+            else TmsError(0, "RETRIES_EXHAUSTED", f"write {action} failed")
+        )
 
     async def reattempt(
         self, awb: str, date: str, slot: str, note: str = "", *, replace: bool = False
