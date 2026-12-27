@@ -1,0 +1,328 @@
+"""Read an address out of the customer's own message, locally.
+
+FR-6.1 the address never goes to a model. The customer still has to be able to
+correct it, so the fields are read here, in code, and only placeholders are
+shown to the model. Everything this finds stays in this process.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+SPLIT_RE = re.compile(r",|\.\s|।|\n|;")
+
+# markers that come before the landmark: "near SBI ATM"
+LANDMARK_PREFIXES = (
+    "near",
+    "landmark",
+    "opposite",
+    "behind",
+    "beside",
+    "next to",
+    "close to",
+)
+
+# markers that come after it: "Reliance Fresh ke paas"
+LANDMARK_SUFFIXES = (
+    "ke paas",
+    "ke pass",
+    "ke samne",
+    "ke saamne",
+    "ke aage",
+    "के पास",
+    "அருகில்",
+)
+
+PINCODE_LABELS = ("pincode", "pin code", "pincode:", "pin", "पिनकोड", "பின்கோட்")
+
+# A segment that only announces the correction - "the address is wrong",
+# "address galat hai", "ghar ka number missing tha" - is not part of the street.
+PREAMBLE_WORDS = (
+    "address",
+    "pata",
+    "ghar ka number",
+    "missing",
+    "wrong",
+    "galat",
+    "change",
+    "update",
+    "correct",
+    "thik",
+    "sahi",
+    "मुखवरा",
+    "पता",
+    "गलत",
+    "முகவரி",
+    "தவறு",
+)
+
+STREET_WORDS = (
+    "flat",
+    "house",
+    "plot",
+    "door",
+    "building",
+    "apartment",
+    "apartments",
+    "sector",
+    "nagar",
+    "colony",
+    "street",
+    "road",
+    "cross",
+    "lane",
+    "block",
+    "floor",
+    "marg",
+    "extension",
+)
+
+PINCODE_RE = re.compile(r"\b(\d{5,6})\b")
+
+# A segment made only of these is chat, not a street line ("Sorry", "Yes, correct").
+FILLER_WORDS = frozenset(
+    {
+        "sorry",
+        "ok",
+        "okay",
+        "thanks",
+        "thank",
+        "you",
+        "please",
+        "pls",
+        "ji",
+        "sir",
+        "madam",
+        "ma'am",
+        "yes",
+        "yeah",
+        "correct",
+        "right",
+        "fine",
+        "haan",
+        "han",
+        "ha",
+        "sahi",
+        "theek",
+        "thik",
+        "aama",
+        "seri",
+        "sari",
+        "hain",
+        "hai",
+        "ஆம்",
+        "சரி",
+        "हाँ",
+        "हां",
+        "ठीक",
+        "सही",
+    }
+)
+
+
+HOUSE_RE = re.compile(r"^[a-z]{0,3}[-/ ]?\d", re.IGNORECASE)
+
+
+def _looks_like_street(segment: str) -> bool:
+    """A street line starts with a house number or a street word - not "20%"."""
+    words = segment.lower().split()
+    if any(word.strip(",.") in STREET_WORDS for word in words[:2]):
+        return True
+    return bool(HOUSE_RE.match(segment.strip()))
+
+
+def _is_filler(segment: str) -> bool:
+    words = [w for w in re.split(r"[\s,]+", segment.lower()) if w]
+    return bool(words) and all(word.strip(".,!") in FILLER_WORDS for word in words)
+
+
+def _has_digit(segment: str) -> bool:
+    return any(char.isdigit() for char in segment)
+
+
+def _looks_like_preamble(segment: str) -> bool:
+    """A segment with no digits that only talks about the correction itself."""
+    lowered = segment.lower()
+    if _has_digit(segment):
+        return False
+    return any(word in lowered for word in PREAMBLE_WORDS)
+
+
+LEAD_WORDS = (
+    "yes",
+    "yeah",
+    "yep",
+    "ok",
+    "okay",
+    "sure",
+    "haan",
+    "han",
+    "actually",
+    "please",
+    "pls",
+    "use",
+    "send it to",
+    "send to",
+    "deliver to",
+    "deliver it to",
+    "it is",
+    "it's",
+    "that is",
+    "this is",
+    "is",
+    "it",
+)
+
+
+def _strip_lead(segment: str) -> str:
+    text = segment.strip()
+    # "yes, actually use 45 New Road" is a street line with a preamble in front
+    changed = True
+    while changed:
+        changed = False
+        for word in LEAD_WORDS:
+            stripped = re.sub(rf"^{re.escape(word)}\b[\s,:-]*", "", text, flags=re.IGNORECASE)
+            if stripped != text and stripped:
+                text = stripped.lstrip()
+                changed = True
+    # "Full address: B-17" is a label, not part of the street
+    text = re.sub(
+        r"^(?:full |new |corrected |complete )?address\s*:?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text.strip()
+
+
+def parse_address(text: str) -> dict[str, Any]:
+    """Pull line1, landmark and pincode out of one message.
+
+    Returns only what it found: an empty dict means this message carries no
+    address, and the caller keeps using whatever the conversation already has.
+    """
+    if not text:
+        return {}
+
+    found: dict[str, Any] = {}
+
+    pincode_match = list(PINCODE_RE.finditer(text))
+    if pincode_match:
+        found["pincode"] = pincode_match[-1].group(1)
+
+    street: list[str] = []
+    for raw in SPLIT_RE.split(text):
+        segment = raw.strip(" \t,.;")
+        if not segment:
+            continue
+
+        lowered = segment.lower()
+
+        # the segment that carries the pincode is not a street line
+        if found.get("pincode") and found["pincode"] in segment:
+            continue
+
+        prefix = next((m for m in LANDMARK_PREFIXES if lowered.startswith(m)), None)
+        suffix = next((m for m in LANDMARK_SUFFIXES if lowered.endswith(m)), None)
+        if prefix:
+            landmark = segment[len(prefix) :].strip(" :-")
+        elif suffix:
+            landmark = segment[: -len(suffix)].strip(" :-,")
+        else:
+            landmark = None
+
+        if landmark is not None:
+            if landmark and "landmark" not in found:
+                found["landmark"] = landmark
+            continue
+
+        if _looks_like_preamble(segment) or _is_filler(segment):
+            continue
+
+        street.append(_strip_lead(segment))
+
+    # Only claim an address when something in the message says so: a pincode,
+    # a landmark, or a segment with a house number or a street word. Without
+    # this, "Main ghar pe nahi tha" reads as a street line and the model is
+    # handed a placeholder instead of the customer's actual message.
+    strong = bool(found.get("pincode")) or "landmark" in found
+    if not strong:
+        strong = any(_looks_like_street(segment) for segment in street)
+    if not strong:
+        return {}
+
+    if street:
+        found["line1"] = ", ".join(part for part in street if part)
+
+    return found
+
+
+# --- de-identification for anything that is not the address flow -----------
+
+# "My name is Synthetic Person" and its Hindi equivalents.
+NAME_PATTERNS = (
+    re.compile(
+        r"\b(?:my name is|i am|i'm|this is)\s+"
+        r"([^\W\d_][\w\u0900-\u097f\u0b80-\u0bff]*(?:\s+[^\W\d_][\w\u0900-\u097f\u0b80-\u0bff]*){0,3})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:mera naam|naam)\s+"
+        r"([^\W\d_][\w\u0900-\u097f\u0b80-\u0bff]*(?:\s+[^\W\d_][\w\u0900-\u097f\u0b80-\u0bff]*){0,3})\s+(?:hai|है)",
+        re.IGNORECASE,
+    ),
+    # "Customer: priya sharma" - a labelled name, lower case or not
+    re.compile(
+        r"\b(?:customer|name|naam|grahak|naam)\s*(?:name)?\s*[:\-\u2013]\s*"
+        r"([^\W\d_][\w\u0900-\u097f\u0b80-\u0bff]*(?:\s+[^\W\d_][\w\u0900-\u097f\u0b80-\u0bff]*){0,3})",
+        re.IGNORECASE,
+    ),
+)
+
+# A segment is treated as a street line for redaction when it opens with a
+# house number and carries at least two words ("12 Example Street"), or names
+# a street at all - "48 characters" is neither.
+STREET_NUMBER_RE = re.compile(r"^[a-z]{0,3}[-/ ]?\d+", re.IGNORECASE)
+
+
+# "Synthetic Person" on its own - two or more capitalised words in a row.
+PROPER_NOUN_RE = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})+\b")
+
+
+def redact_names(text: str) -> str:
+    """FR-6.1 a customer's name never reaches a model or a log line."""
+    if not text:
+        return text
+    out = text
+    for index, pattern in enumerate(NAME_PATTERNS, start=1):
+        out = pattern.sub(f"__NAME{index}__", out)
+    return PROPER_NOUN_RE.sub("__NAME1__", out)
+
+
+def _street_for_redaction(segment: str) -> bool:
+    lowered = segment.lower()
+    if any(word in lowered.split() for word in STREET_WORDS):
+        return True
+    if not STREET_NUMBER_RE.match(segment.strip()):
+        return False
+    words = [w for w in re.split(r"\s+", segment.strip()) if w]
+    return len(words) >= 3
+
+
+def redact_streets(text: str) -> str:
+    """FR-6.1 replace street lines in free text - remarks, logs - with a token."""
+    if not text:
+        return text
+    parts = SPLIT_RE.split(text)
+    if len(parts) == 1 and not _street_for_redaction(parts[0]):
+        return text
+    out: list[str] = []
+    for part in parts:
+        segment = part.strip()
+        if segment and _street_for_redaction(segment):
+            out.append("__ADDR1__")
+        else:
+            out.append(part)
+    separator = ", " if "," in text else " "
+    return separator.join(part.strip() for part in out).strip()

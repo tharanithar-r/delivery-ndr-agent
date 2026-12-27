@@ -148,35 +148,11 @@ async def test_an_address_update_asks_the_pincode_endpoint():
 
 
 @pytest.mark.anyio
-async def test_an_address_query_is_answered_from_the_records_not_the_model():
-    # FR-6.1 the address never reaches the model, so server code answers it
+async def test_an_address_query_never_reads_the_address_back():
+    # phase 6: nothing proves the person in the chat is the customer, so the
+    # agent offers to correct the address instead of disclosing it
     calls: list = []
     llm = make_llm({"intent": "address_query", "reply": ""}, calls)
-
-    async def address_lookup():
-        return {"line1": "108, Civil Lines", "city": "Mumbai", "pincode": "400013"}
-
-    conversation = Conversation(id="C1", awb="AWB1")
-    turn = await respond(
-        conversation,
-        "what is the address",
-        llm=llm,
-        context=CONTEXT,
-        today=TODAY,
-        now=0.0,
-        address_lookup=address_lookup,
-    )
-
-    assert "108, Civil Lines" in turn.replies[0]
-    assert "400013" in turn.replies[0]
-    assert turn.write is None
-    prompt = calls[0].content.decode()
-    assert "Civil Lines" not in prompt, "the address must not be in the prompt"
-
-
-@pytest.mark.anyio
-async def test_an_address_query_without_a_record_offers_to_update_it():
-    llm = make_llm({"intent": "address_query", "reply": ""}, [])
     conversation = Conversation(id="C1", awb="AWB1")
 
     turn = await respond(
@@ -186,8 +162,8 @@ async def test_an_address_query_without_a_record_offers_to_update_it():
         context=CONTEXT,
         today=TODAY,
         now=0.0,
-        address_lookup=None,
     )
 
-    assert "update" in turn.replies[0].lower()
+    assert "cannot read the address back" in turn.replies[0].lower()
     assert turn.write is None
+    assert "Civil Lines" not in calls[0].content.decode()

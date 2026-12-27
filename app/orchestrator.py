@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import date
 from typing import Any
 
+from .address import parse_address, redact_names
 from .agent import (
     NO_PROMISE,
     Conversation,
@@ -25,7 +26,7 @@ from .agent import (
 )
 from .brands import Brand, config_for
 from .llm import LlmClient
-from .safety import Codes, guard_outbound, is_stop
+from .safety import Codes, from_model, guard_outbound, is_affirmative, is_stop, to_model
 from .tms import PincodeResult
 from .voice import rephrase
 
@@ -118,6 +119,63 @@ def opening_message(conversation: Conversation, context: dict[str, Any]) -> str:
     return by_language.get(language) or by_language["en"]
 
 
+ADDRESS_TOKENS = ("__ADDR1__", "__LM1__")
+
+
+def redact_address(text: str, local: dict[str, Any]) -> str:
+    """FR-6.1 swap the parsed address for placeholders before the model sees it."""
+    hidden = text
+    for value, token in (
+        (local.get("line1"), ADDRESS_TOKENS[0]),
+        (local.get("landmark"), ADDRESS_TOKENS[1]),
+    ):
+        if not value:
+            continue
+        if value in hidden:
+            hidden = hidden.replace(value, token)
+        else:
+            # the pieces were separated differently in the original text
+            for part in value.split(", "):
+                if part:
+                    hidden = hidden.replace(part, token)
+    return hidden
+
+
+def with_local_address(decision: Decision, local: dict[str, Any]) -> Decision:
+    """The address values come from the parser, not from the model."""
+    if not local:
+        return decision
+    return replace(
+        decision,
+        line1=local.get("line1") or decision.line1,
+        landmark=local.get("landmark") or decision.landmark,
+        pincode=local.get("pincode") or decision.pincode,
+    )
+
+
+def proposal_values(conversation: Conversation) -> tuple[str, ...]:
+    """Address values that must not appear in a rephrasing request."""
+    if conversation.proposal is None:
+        return ()
+    payload = conversation.proposal.payload
+    return tuple(value for value in payload.values() if isinstance(value, str) and value)
+
+
+def restore_decision(decision: Decision, tokens: dict[str, str]) -> Decision:
+    """FR-6.1 put the real phone and pincode back after the model has read them."""
+    if not tokens:
+        return decision
+    return replace(
+        decision,
+        reply=from_model(decision.reply, tokens),
+        line1=from_model(decision.line1, tokens),
+        landmark=from_model(decision.landmark, tokens),
+        city=from_model(decision.city, tokens),
+        pincode=from_model(decision.pincode, tokens),
+        reason=from_model(decision.reason, tokens),
+    )
+
+
 def _enforce_brand(brand: Brand, turn: Turn) -> Turn:
     """FR-8.1 a brand that does not allow an action never gets that write."""
     if turn.write is None:
@@ -144,7 +202,6 @@ async def respond(
     today: date,
     now: float,
     pincode_lookup: PincodeLookup | None = None,
-    address_lookup: Callable[[], Awaitable[dict[str, Any]]] | None = None,
 ) -> Turn:
     """Handle one customer message and return what to say and what to write.
 
@@ -163,28 +220,55 @@ async def respond(
         )
 
     brand = config_for(context.get("brand"))
-    messages = extraction_messages(context, conversation, text, today=today, brand=brand)
+
+    # FR-6.1 the address is read here, in code, and never leaves this process.
+    # The model sees placeholders: it still classifies the turn, but the values
+    # it would have extracted are the local ones.
+    local = parse_address(text)
+    hidden_text = redact_names(redact_address(text, local))
+    masked, tokens = to_model(hidden_text)
+
+    messages = extraction_messages(context, conversation, masked, today=today, brand=brand)
     result = await llm.complete(messages, json_mode=True)
-    decision = parse_decision(result.text)
+    decision = restore_decision(parse_decision(result.text), tokens)
+    decision = with_local_address(decision, local)
     if decision.language:
         # the customer's own words decide the language, not the shipment hint
         conversation.language = settle_language(decision.language, text, conversation.language)
 
     if decision.intent == "address_query":
-        # FR-6.1 the address never goes to the model, so the answer is composed
-        # here from the TMS record instead of being written by the model.
-        address = await address_lookup() if address_lookup else None
-        if address:
-            reply = (
-                f"The address we have for this parcel is {address.get('line1')}, "
-                f"{address.get('city')} {address.get('pincode')}. Is that correct?"
-            )
-        else:
-            reply = (
-                "I cannot read the address back here, but I can update it - could you "
-                "share the house number, a landmark and the pincode?"
-            )
+        # Nothing here reads an address back. There is no way to prove the
+        # person in the chat is the customer, so the agent offers to correct
+        # the address instead of disclosing it.
+        reply = (
+            "I cannot read the address back here, but I can update it - could you "
+            "share the house number, a landmark and the pincode?"
+        )
         return _apply_guard(replace(Turn([reply], status="open"), decision=decision))
+
+    # FR-3.6 / FR-10.1 the confirmation is decided here, not by the model.
+    # An `affirm` on a message that declines or says something unrelated is
+    # spent, and an unambiguous yes against a pending proposal is honoured even
+    # when the model called the turn something else.
+    affirmed = is_affirmative(text)
+    declined_affirm = decision.intent == "affirm" and not affirmed
+
+    # A message that carries address details revises the proposal on the table.
+    # The old confirmation is void, so the customer is asked again about the
+    # new details - never about the ones they just corrected.
+    revised = bool(local) and conversation.proposal is not None
+    if revised:
+        conversation.proposal = None
+        decision = replace(decision, intent="address_update")
+    elif declined_affirm:
+        decision = Decision(intent="unknown", language=decision.language)
+    elif (
+        not revised
+        and conversation.proposal is not None
+        and affirmed
+        and decision.intent not in {"affirm", "opt_out", "abuse"}
+    ):
+        decision = replace(decision, intent="affirm")
 
     pincode_result = None
     if decision.intent == "address_update" and pincode_lookup:
@@ -201,5 +285,11 @@ async def respond(
         pincode_result=pincode_result,
     )
     turn = _apply_guard(replace(_enforce_brand(brand, turn), decision=decision))
+    if declined_affirm:
+        turn = replace(turn, refusal=Codes.CONFIRMATION_MISMATCH)
+
     # the server decided; now let the model say it in the customer's own words
-    return await rephrase(turn, conversation, llm=llm, brand=brand)
+    secret = proposal_values(conversation)
+    turn = await rephrase(turn, conversation, llm=llm, brand=brand, hidden=secret)
+    # FR-6.7 ... and the guard runs again on what it wrote
+    return _apply_guard(turn)

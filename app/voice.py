@@ -18,6 +18,7 @@ from dataclasses import replace
 
 from .agent import Conversation, Turn
 from .llm import LlmClient, LlmError
+from .safety import from_model, to_model
 
 LANGUAGE_NAMES = {
     "en": "English",
@@ -32,6 +33,7 @@ MAX_CHARS = 300
 # Words that only make sense once something has actually been written. A
 # refusal or a pending proposal that uses one of them is a lie to the customer.
 SUCCESS_WORDS = (
+    "done",
     "booked",
     "confirmed",
     "scheduled",
@@ -53,11 +55,18 @@ def _system(language: str, brand: object | None) -> str:
         if brand is not None
         else ""
     )
+    script = (
+        "Tanglish means Tamil words written in Latin letters: use Latin letters only, "
+        "never Tamil script.\n"
+        if language == "tanglish"
+        else ""
+    )
     return (
         "You write the next WhatsApp message for a delivery-support assistant.\n"
         + voice
         + f"Write in {LANGUAGE_NAMES.get(language, 'English')}.\n"
-        "The FACTS below are what our system actually did. Do not contradict them and "
+        + script
+        + "The FACTS below are what our system actually did. Do not contradict them and "
         "do not change any date, slot, pincode or address.\n"
         "Say only what the FACTS say. Do not promise anything else - no future update, "
         "no callback, no time window, no guarantee.\n"
@@ -94,14 +103,27 @@ async def rephrase(
     *,
     llm: LlmClient,
     brand: object | None = None,
+    hidden: tuple[str, ...] = (),
 ) -> Turn:
     """Model wording for the decision, or the template when that goes wrong."""
     if not turn.replies:
         return turn
 
+    # FR-6.1 the fact can carry an address or a pincode, so the known values are
+    # swapped for placeholders here, exactly as they are for the extraction call
+    fact = turn.replies[0]
+    tokens: dict[str, str] = {}
+    for index, value in enumerate((v for v in hidden if v), start=1):
+        if value in fact:
+            token = f"__SECRET{index}__"
+            tokens[token] = value
+            fact = fact.replace(value, token)
+    fact, masked = to_model(fact)
+    tokens.update(masked)
+
     messages = [
         {"role": "system", "content": _system(conversation.language, brand)},
-        {"role": "user", "content": f"FACTS: {turn.replies[0]}"},
+        {"role": "user", "content": f"FACTS: {fact}"},
     ]
     try:
         result = await llm.complete(messages, temperature=0.4, max_tokens=160)
@@ -111,4 +133,4 @@ async def rephrase(
     text = _clean(result.text)
     if not usable(text, turn):
         return turn
-    return replace(turn, replies=[text])
+    return replace(turn, replies=[from_model(text, tokens)])

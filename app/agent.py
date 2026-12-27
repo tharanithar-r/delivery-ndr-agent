@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -405,9 +406,10 @@ def extraction_messages(
     brand: Any = None,
 ) -> list[dict[str, str]]:
     """FR-3.2 the prompt. Everything identifying is already gone (FR-6.1)."""
+    # FR-6.1 the payload holds the address and pincode - the model only needs
+    # to know that something is waiting, not what the values are
     pending = (
-        f"Pending proposal, awaiting a yes or no: {conversation.proposal.outcome} "
-        f"{json.dumps(conversation.proposal.payload, ensure_ascii=False)}"
+        f"Pending proposal, awaiting a yes or no: {conversation.proposal.outcome}."
         if conversation.proposal
         else "No proposal is pending."
     )
@@ -488,13 +490,19 @@ def _extract_json(raw: str) -> dict[str, Any] | None:
 
 
 def _coerce_offset(value: Any) -> int | None:
-    """Models return numbers as strings often enough to matter."""
+    """Models return numbers as strings often enough to matter.
+
+    NaN and infinity are rejected outright: they parse as floats and used to
+    raise on the int() call, which turned a bad model answer into a 500.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int | float):
-        return int(value)
-    if isinstance(value, str) and value.strip().lstrip("+").isdigit():
-        return int(value.strip())
+        return int(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        text = value.strip().lstrip("+")
+        if text.isdigit():
+            return int(text)
     return None
 
 
@@ -576,9 +584,19 @@ def _coerce_language(value: Any) -> str:
     return ""
 
 
+MODEL_TOKEN_RE = re.compile(r"__[A-Z]+\d+__")
+
+
 def _coerce_pincode(value: Any) -> str:
-    """Digits only: models like to answer "560038." or "560038,"."""
-    return "".join(char for char in str(value or "") if char.isdigit())
+    """Digits only: models like to answer "560038." or "560038,".
+
+    A placeholder from the masking layer (FR-6.1) is passed through untouched so
+    the real pincode can be put back once the model has been read.
+    """
+    text = str(value or "").strip()
+    if MODEL_TOKEN_RE.fullmatch(text):
+        return text
+    return "".join(char for char in text if char.isdigit())
 
 
 LANDMARK_PREFIXES = ("near ", "next to ", "opposite ", "behind ", "beside ", "close to ")
@@ -630,6 +648,14 @@ def parse_decision(raw: str) -> Decision:
     body = _extract_json(raw)
     if body is None:
         return Decision(reply=(raw or "").strip() if isinstance(raw, str) else "")
+    try:
+        return _decision_from(body)
+    except (TypeError, ValueError):
+        # a field of the wrong shape is a bad answer, not a 500
+        return Decision(intent="unknown")
+
+
+def _decision_from(body: dict[str, Any]) -> Decision:
 
     landmark = _coerce_landmark(body.get("landmark"))
     line1 = str(body.get("line1") or "").strip()

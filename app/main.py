@@ -437,9 +437,15 @@ async def _handle_turn(conversation_id: str, body: NewMessage) -> dict:
             pincode_lookup=lookup,
         )
     except LlmError:
-        # NFR-10 degrade, don't crash the turn
+        # NFR-10 degrade, don't crash the turn. The thread is handed to the
+        # desk - status and flag together, so the console filter finds it and
+        # the reminder loop (which only looks at open threads) leaves it alone.
         conversation.needs_human = True
+        conversation.status = "needs_human"
         store().add_timeline(conversation.awb, "LLM_UNAVAILABLE", conversation.id)
+        store().add_message(
+            conversation_id, "agent", HOLDING_MESSAGE, language=conversation.language
+        )
         _persist(session)
         _record_usage(conversation_id, before)
         return {"messages": [{"text": HOLDING_MESSAGE}]}

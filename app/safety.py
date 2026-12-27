@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-PHONE_RE = re.compile(r"\b\d{10}\b")
+from .address import redact_names, redact_streets
+
+PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]?)?(?:\d[\s-]?){9}\d(?!\d)")
 PINCODE_RE = re.compile(r"\b\d{6}\b")
 
 MAX_MESSAGE_CHARS = 300
@@ -52,7 +54,47 @@ def mask(text: str, extra: Iterable[str] = ()) -> str:
         text = re.sub(re.escape(value), "[redacted]", text, flags=re.IGNORECASE)
 
     text = PHONE_RE.sub("[redacted-phone]", text)
-    return PINCODE_RE.sub("[redacted-pincode]", text)
+    text = PINCODE_RE.sub("[redacted-pincode]", text)
+    # FR-6.1 names and street lines go too, in logs and in model context
+    return redact_streets(redact_names(text))
+
+
+MODEL_PHONE_RE = re.compile(r"\b(?:\+?91[\s-]?)?\d{10}\b")
+MODEL_PIN_RE = re.compile(r"\b\d{5,6}\b")
+
+
+def to_model(text: str) -> tuple[str, dict[str, str]]:
+    """FR-6.1 swap phones and pincodes for placeholders before the model sees them.
+
+    The placeholders are plain ASCII so a model echoes them back intact; the
+    caller puts the real values back into the parsed decision, so the write to
+    the TMS still carries the customer's own pincode.
+    """
+    if not text:
+        return text, {}
+
+    tokens: dict[str, str] = {}
+
+    def swap(pattern: re.Pattern[str], prefix: str) -> None:
+        nonlocal text
+
+        def replace(match: re.Match[str]) -> str:
+            token = f"__{prefix}{len(tokens) + 1}__"
+            tokens[token] = match.group(0)
+            return token
+
+        text = pattern.sub(replace, text)
+
+    swap(MODEL_PHONE_RE, "PHONE")
+    swap(MODEL_PIN_RE, "PIN")
+    return text, tokens
+
+
+def from_model(text: str, tokens: dict[str, str]) -> str:
+    """Put the real values back into text the model returned."""
+    for token, value in tokens.items():
+        text = text.replace(token, value)
+    return text
 
 
 class MaskingFilter(logging.Filter):
@@ -70,6 +112,11 @@ class MaskingFilter(logging.Filter):
             record.args = tuple(mask(arg) if isinstance(arg, str) else arg for arg in record.args)
         if record.exc_text:
             record.exc_text = mask(record.exc_text)
+        if record.exc_info:
+            # format it here so the traceback is masked before any formatter
+            # gets a chance to write the raw exception out
+            record.exc_text = mask(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
         return True
 
 
@@ -95,7 +142,9 @@ def to_llm_context(event: dict[str, Any]) -> dict[str, Any]:
     """
     context: dict[str, Any] = {
         "reason_code": event.get("reason_code"),
-        "courier_remark": event.get("courier_remark"),
+        # the remark is free text written by a courier; mask anything personal
+        # in it before it can reach a third-party model
+        "courier_remark": mask(event.get("courier_remark") or "") or None,
         "attempt_no": event.get("attempt_no"),
         "brand": event.get("brand"),
         "payment_mode": event.get("payment_mode"),
@@ -126,6 +175,21 @@ MESSAGING_WORDS = (
 )
 OPT_OUT_PHRASES = (
     "unsubscribe",
+    # these all name the messages themselves: "don't send to the old address"
+    # is a delivery instruction, not an opt-out
+    # every phrase names the messages themselves - "don't send any more
+    # parcels" is a delivery instruction, not an opt-out
+    "any more messages",
+    "don't send any more messages",
+    "dont send any more messages",
+    "don't send any message",
+    "stop sending messages",
+    "message vaddu",
+    "messages vaddu",
+    "msg vaddu",
+    "message vaddhu",
+    "stop messaging",
+    "stop texting",
     "opt out",
     "opt-out",
     "do not message",
@@ -141,6 +205,157 @@ OPT_OUT_PHRASES = (
     "தொடர்பு வேண்டாம்",
     "மெசேஜ் வேண்டாம்",
 )
+
+
+# FR-3.6 the customer has to actually say yes. The model's `affirm` intent
+# is a hint; these are the words a person uses to agree, and a negation
+# anywhere in the message cancels them.
+AFFIRM_TOKENS = (
+    "yes",
+    "yeah",
+    "yep",
+    "ok",
+    "okay",
+    "sure",
+    "confirm",
+    "correct",
+    "right",
+    "go ahead",
+    "haan",
+    "han",
+    "haa",
+    "sahi",
+    "sahi hai",
+    "theek",
+    "theek hai",
+    "thik",
+    "thik hai",
+    "bilkul",
+    "aama",
+    "aamaa",
+    "seri",
+    "sari",
+    "சரி",
+    "ஆம்",
+    "ஆமாம்",
+    "हाँ",
+    "हां",
+    "जी",
+    "ठीक",
+    "सही",
+)
+
+NEGATION_TOKENS = (
+    "no",
+    "not",
+    "dont",
+    "don't",
+    "do not",
+    "nahi",
+    "nahin",
+    "nhi",
+    "mat",
+    "na",
+    "cancel",
+    "change",
+    "wait",
+    "ruko",
+    "vendam",
+    "vendaam",
+    "வேண்டாம்",
+    "नहीं",
+    "मत",
+)
+
+# Words that turn a "yes" into something else: the customer is disagreeing,
+# refusing, or asking for a different outcome.
+CONTRADICTION_TOKENS = (
+    "wrong",
+    "galat",
+    "गलत",
+    "refuse",
+    "refusing",
+    "reject",
+    "incorrect",
+    "different",
+    "instead",
+    "another",
+    "other",
+    "but",
+    "lekin",
+    "however",
+    "ஆனால்",
+    "தவறு",
+)
+
+# Naming a day or a slot is a new request, not a confirmation of this one.
+CHANGE_TOKENS = (
+    "today",
+    "tomorrow",
+    "morning",
+    "afternoon",
+    "evening",
+    "aaj",
+    "kal",
+    "parso",
+    "subah",
+    "shaam",
+    "sham",
+    "dopahar",
+    "naalaiku",
+    "naalai",
+    "kaalaila",
+    "saayankalam",
+    "madhiyana",
+    "இன்று",
+    "நாளை",
+    "காலை",
+    "மதியம்",
+    "மாலை",
+    "आज",
+    "कल",
+    "सुबह",
+    "दोपहर",
+    "शाम",
+)
+
+
+def is_affirmative(text: str) -> bool:
+    """Did the customer's own words say yes?
+
+    Guards the write path against a model that reports `affirm` for a message
+    that declines, or for something unrelated.
+    """
+    normalised = re.sub(r"\s+", " ", (text or "").lower()).strip()
+    if not normalised:
+        return False
+    words = set(re.findall(r"[\w'\u0b80-\u0bff\u0900-\u097f]+", normalised))
+    if any(neg in words or f" {neg} " in f" {normalised} " for neg in NEGATION_TOKENS):
+        return False
+
+    # a pincode in the message means the customer is revising the details, not
+    # confirming the ones on the table
+    if any(len(digits) in {5, 6} for digits in re.findall(r"\d+", normalised)):
+        return False
+
+    # "yes, that address is wrong" / "haan, lekin galat hai" / "yes, tomorrow
+    # evening instead" all contain a yes word and none of them is a yes
+    for token in CONTRADICTION_TOKENS + CHANGE_TOKENS:
+        if token.isascii():
+            if token in words:
+                return False
+        elif token in normalised:
+            return False
+
+    # Latin words match whole words, so "book kar do" cannot pass on "ok";
+    # Hindi and Tamil match as substrings, since their scripts do not space cleanly.
+    latin = [token for token in AFFIRM_TOKENS if token.isascii()]
+    script = [token for token in AFFIRM_TOKENS if not token.isascii()]
+    if any(token in words for token in latin):
+        return True
+    if any(" " in token and token in normalised for token in latin):
+        return True
+    return any(token in normalised for token in script)
 
 
 def is_stop(text: str) -> bool:
