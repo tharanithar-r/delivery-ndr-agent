@@ -93,7 +93,15 @@ def make_llm(replies: list[str], clock) -> LlmClient:
     queue = list(replies)
 
     def handler(request):
-        text = queue.pop(0) if queue else '{"intent": "unknown"}'
+        payload = json.loads(request.content)
+        if "response_format" in payload:
+            # the classification call
+            text = queue.pop(0) if queue else '{"intent": "unknown"}'
+        else:
+            # the rephrase call. Feed it something unusable so the
+            # deterministic wording stands; the rephrase itself is covered in
+            # tests/test_voice.py.
+            text = '{"unusable": true}'
         return httpx.Response(
             200,
             json={

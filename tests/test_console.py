@@ -13,6 +13,7 @@ def client(monkeypatch):
     monkeypatch.setattr(main, "_sessions", {})
     monkeypatch.setattr(main, "_clients", {})
     store.open_conversation("c1", "AWB1", language="hinglish", reason_code="CUSTOMER_NOT_REACHABLE")
+    store.open_conversation("c3", "AWB3", language="tanglish", reason_code="CUSTOMER_NOT_REACHABLE")
     store.open_conversation("c2", "AWB2", language="ta", reason_code="ADDRESS_ISSUE")
     store.update_conversation("c2", status="resolved", outcome="address_update")
     store.add_message("c1", "agent", "Namaste - aaj delivery nahi ho payi.")
@@ -22,7 +23,7 @@ def client(monkeypatch):
 
 def test_the_list_shows_every_conversation(client):
     body = client.get("/api/conversations").json()
-    assert {c["id"] for c in body["conversations"]} == {"c1", "c2"}
+    assert {c["id"] for c in body["conversations"]} == {"c1", "c2", "c3"}
 
 
 def test_filters_narrow_the_list(client):
@@ -33,6 +34,9 @@ def test_filters_narrow_the_list(client):
     assert [
         c["id"] for c in client.get("/api/conversations?language=hinglish").json()["conversations"]
     ] == ["c1"]
+    assert [
+        c["id"] for c in client.get("/api/conversations?language=tanglish").json()["conversations"]
+    ] == ["c3"]
     assert [
         c["id"]
         for c in client.get("/api/conversations?reason_code=ADDRESS_ISSUE").json()["conversations"]
@@ -120,3 +124,13 @@ def test_the_console_never_returns_the_tms_key(client, monkeypatch):
     for body in (listed, detail):
         assert "tms_secret_key" not in body
         assert "expires_at" not in body
+
+
+def test_the_language_filter_offers_every_language_we_serve(client):
+    # the phase 2 language retest: tanglish conversations were stored but the
+    # console could not filter to them
+    from app.agent import LANGUAGES
+
+    page = client.get("/").text
+    for language in LANGUAGES:
+        assert f"<option>{language}</option>" in page

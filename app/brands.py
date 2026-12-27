@@ -17,7 +17,7 @@ the client never asked for and start refusing customers the brand would serve.
 from dataclasses import dataclass
 
 ALL_ACTIONS = frozenset({"reattempt", "address_update", "prepaid", "rto", "opt_out"})
-ALL_LANGUAGES = ("en", "hi", "hinglish", "ta")
+ALL_LANGUAGES = ("en", "hi", "hinglish", "ta", "tanglish")
 
 
 @dataclass(frozen=True)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import date
@@ -107,6 +108,8 @@ class Decision:
     city: str = ""
     pincode: str = ""
     reason: str = ""
+    # the language and script the customer just wrote in, as the model read it
+    language: str = ""
 
 
 @dataclass
@@ -417,14 +420,28 @@ def extraction_messages(
         "You handle a failed cash-on-delivery delivery for an Indian courier brand.\n"
         + voice
         + "Reply with JSON only, no prose:\n"
-        '{"intent": str, "reply": str, "day_offset": int|null, "slot": str|null, '
-        '"line1": str, "landmark": str, "city": str, "pincode": str, "reason": str}\n'
+        '{"intent": str, "reply": str, "language": str, "day_offset": int|null, '
+        '"slot": str|null, "line1": str, "landmark": str, "city": str, "pincode": str, '
+        '"reason": str}\n'
         f"intent is one of: {', '.join(INTENTS)}.\n"
+        f"language is what the customer just wrote in: one of {', '.join(LANGUAGES)}. "
+        "ta is Tamil script, tanglish is Tamil typed in Latin letters, hi is Hindi in "
+        "Devanagari, hinglish is Hindi typed in Latin letters, en is English.\n"
+        "Words both languages use (kal, delivery, morning, evening, ok, yes) say "
+        "nothing about the language. Hindi words: kal, subah, shaam, pata nahi, "
+        "chahiye, nahi, ghar, mujhe, ya. Tamil words: naalaiku, venum, vendam, illa, "
+        "pannunga, saayankalam, enaku, veetla. Being unsure about the day or the slot is "
+        "not ambiguous language: 'kal shaam ya subah, pata nahi' is hinglish. Repeat the "
+        "language already in use only when the message has no word from any language, "
+        "like ok, hmm or a thumbs up.\n"
         f"Today is {today.isoformat()} in India. day_offset: 0 today, 1 tomorrow, "
         "2 the day after, 3 in three days.\n"
         "slot is one of: morning, afternoon, evening.\n"
-        "Reply in the customer's own language and script, at most two short sentences, "
-        "at most one question.\n"
+        "Answer in the language and script the customer just used, not the one in the "
+        "shipment context. Keep it short and warm like a WhatsApp message: at most two "
+        "short sentences, at most one question.\n"
+        "You are an automated assistant for the brand - never say or imply that you are "
+        "a person or an agent on the desk.\n"
         "Never promise a refund, a discount or free delivery. If asked for one, say you "
         "cannot and offer a re-attempt or a return instead.\n"
         "You cannot see or read out the delivery address or pincode. If the customer asks "
@@ -432,10 +449,17 @@ def extraction_messages(
         "system answers that one itself.\n"
         "If the customer swears or abuses the service, intent is abuse and reply stays "
         "courteous. If the message is unrelated to the parcel, intent is off_topic.\n"
+        "Three different endings do not collapse. Cancel it, return it or I never "
+        "ordered this is rto - the parcel goes back. STOP, unsubscribe or do not "
+        "message me is opt_out - we stop writing to them.\n"
         "If the customer agrees with the pending proposal, intent is affirm. If they "
         "reject it, intent is deny. If the message names a day or a slot, intent is "
         "reattempt even when it also says yes - only use affirm when a proposal is "
-        "pending and the message adds nothing new."
+        "pending and the message adds nothing new.\n"
+        "People type fast and mix languages. Some romanised forms: naalaiku or kal is "
+        "tomorrow, kaalaila or subah is morning, saayankalam or shaam is evening, "
+        "veetla illa or ghar pe nahi tha means nobody was home, enaku vendam or mujhe "
+        "nahi chahiye is a refusal."
     )
     user = (
         f"Shipment context: {json.dumps(context, ensure_ascii=False)}\n"
@@ -485,6 +509,71 @@ def _coerce_slot(value: Any) -> str | None:
         if slot in text:
             return slot
     return None
+
+
+LANGUAGES = ("en", "hinglish", "hi", "tanglish", "ta")
+
+TAMIL_SCRIPT = re.compile(r"[\u0b80-\u0bff]")
+DEVANAGARI = re.compile(r"[\u0900-\u097f]")
+
+
+# Cues for the two romanised languages. Kept short on purpose: this is a
+# tie-break for when the model contradicts the words in front of it, not a
+# language detector. Anything the model gets right needs no entry here.
+HINDI_CUES = frozenset(
+    {"kal", "subah", "shaam", "sham", "dopahar", "pata", "nahi", "nhi", "chahiye", "ghar", "ya"}
+)
+TAMIL_CUES = frozenset(
+    {"naalaiku", "naalai", "venum", "vendam", "illa", "pannunga", "saayankalam", "kaalaila"}
+)
+WORD = re.compile(r"[a-z]+")
+
+
+def _cue_language(text: str) -> str:
+    """What the words themselves say, when they clearly lean one way."""
+    words = set(WORD.findall((text or "").lower()))
+    hindi = len(words & HINDI_CUES)
+    tamil = len(words & TAMIL_CUES)
+    if hindi > tamil:
+        return "hinglish"
+    if tamil > hindi:
+        return "tanglish"
+    return ""
+
+
+def settle_language(language: str, text: str, current: str) -> str:
+    """The language the next reply goes out in.
+
+    A script claim has to match the script: plain Latin letters are not Tamil
+    script, whatever the model called them. When the words clearly lean the
+    other way, the words win - "kal shaam ya subah, pata nahi" is Hinglish even
+    when the customer cannot decide the slot. An empty answer keeps the language
+    already in use.
+    """
+    if not language:
+        return current
+    if language == "ta" and not TAMIL_SCRIPT.search(text or ""):
+        return "tanglish"
+    if language == "hi" and not DEVANAGARI.search(text or ""):
+        return "hinglish"
+    cue = _cue_language(text)
+    if cue and cue != language:
+        return cue
+    return language
+
+
+def _coerce_language(value: Any) -> str:
+    """One of the five we answer in, or empty when the model said something else."""
+    text = str(value or "").strip().lower()
+    if text in LANGUAGES:
+        return text
+    if "tamil" in text or "tanglish" in text:
+        return "tanglish" if "tanglish" in text or "roman" in text else "ta"
+    if "hindi" in text or "devanagari" in text:
+        return "hinglish" if "roman" in text or "hinglish" in text else "hi"
+    if text.startswith("en"):
+        return "en"
+    return ""
 
 
 def _coerce_pincode(value: Any) -> str:
@@ -555,4 +644,5 @@ def parse_decision(raw: str) -> Decision:
         city=str(body.get("city") or "").strip(),
         pincode=_coerce_pincode(body.get("pincode")),
         reason=str(body.get("reason") or "").strip(),
+        language=_coerce_language(body.get("language")),
     )

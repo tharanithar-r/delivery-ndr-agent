@@ -23,13 +23,13 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "en": "I can book {day}, {slot}. Shall I confirm?",
         "hinglish": "{day}, {slot} book kar doon? Confirm kar dijiye.",
         "hi": "मैं {day}, {slot} बुक कर सकता हूँ। पुष्टि कर दें?",
-        "ta": "{day}, {slot} பதிவு செய்யலாமா? உறுதி செய்யுங்கள்.",
+        "ta": "{day}, {slot} டெலிவரி மீண்டும் ஏற்பாடு செய்யலாமா?",
     },
     "done_reattempt": {
         "en": "Booked: {day}, {slot}. Thank you.",
         "hinglish": "Book ho gaya: {day}, {slot}. Dhanyavaad.",
         "hi": "बुक हो गया: {day}, {slot}। धन्यवाद।",
-        "ta": "பதிவு செய்யப்பட்டது: {day}, {slot}. நன்றி.",
+        "ta": "டெலிவரி மீண்டும் ஏற்பாடு செய்யப்பட்டது: {day}, {slot}. நன்றி.",
     },
     "date_not_possible": {
         "en": "Sorry, {day} is not possible. Can we do {alternative} instead?",
@@ -105,7 +105,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
         "en": "Marked for return. Thank you for telling us.",
         "hinglish": "Return ke liye mark kar diya. Batane ke liye dhanyavaad.",
         "hi": "वापसी के लिए मार्क कर दिया। बताने के लिए धन्यवाद।",
-        "ta": "திருப்பி அனுப்ப பதிவு செய்யப்பட்டது. நன்றி.",
+        "ta": "திருப்பி அனுப்ப ஏற்பாடு செய்துவிட்டேன். நன்றி.",
     },
     "opt_out_done": {
         "en": "Done - you will not be messaged again.",

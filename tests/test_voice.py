@@ -1,0 +1,276 @@
+"""The model writes the sentence; the server keeps the truth.
+
+The retest found a Tamil message answered in Hindi, because the language came
+from the shipment hint and was never updated. Now the model reports the
+language it read, and writes the wording - with the decision still made in
+code and checked before the words go out.
+"""
+
+import json
+from datetime import date
+
+import httpx
+import pytest
+from conftest import FakeClock
+
+from app.agent import Conversation, Turn
+from app.llm import LlmClient
+from app.orchestrator import respond
+from app.pricing import Pricing
+from app.replies import say
+from app.voice import rephrase, usable
+
+TODAY = date(2026, 12, 28)
+CONTEXT = {"reason_code": "CUSTOMER_NOT_REACHABLE", "city": "Mumbai"}
+
+
+def make_llm(decision: dict, wording: str, calls: list | None = None) -> LlmClient:
+    """Answers the classification call with JSON and the rephrase call with prose."""
+
+    def handler(request):
+        payload = json.loads(request.content)
+        if calls is not None:
+            calls.append(payload)
+        text = json.dumps(decision) if "response_format" in payload else wording
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "choices": [{"message": {"role": "assistant", "content": text}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    clock = FakeClock()
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return LlmClient(
+        "https://llm.test/v1",
+        "k",
+        "gpt-4o-mini",
+        http=http,
+        pricing=Pricing(catalogue={}, usd_inr=90.0),
+        sleep=clock.sleep,
+        rng=lambda: 0.0,
+    )
+
+
+@pytest.mark.anyio
+async def test_tanglish_in_gets_tanglish_out_on_an_english_hinted_shipment():
+    conversation = Conversation(id="C1", awb="AWB1", language="en")
+    calls: list = []
+
+    turn = await respond(
+        conversation,
+        "Naalaiku evening delivery pannunga",
+        llm=make_llm(
+            {
+                "intent": "reattempt",
+                "day_offset": 1,
+                "slot": "evening",
+                "language": "tanglish",
+            },
+            "Seri, naalaiku saayankalam delivery book pannava?",
+            calls,
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert conversation.language == "tanglish"
+    assert turn.replies == ["Seri, naalaiku saayankalam delivery book pannava?"]
+    assert turn.write is None
+    assert conversation.proposal.outcome == "reattempt"
+
+    wording_prompt = calls[-1]["messages"]
+    assert "Tanglish" in wording_prompt[0]["content"]
+    assert "29 Dec" in wording_prompt[1]["content"], "the facts came from the decision"
+
+
+@pytest.mark.anyio
+async def test_tamil_script_in_gets_tamil_script_out():
+    # the P1 from the retest: an English-hinted shipment answered Tamil in Hindi
+    conversation = Conversation(id="C1", awb="AWB1", language="en")
+
+    turn = await respond(
+        conversation,
+        "2026-12-28 காலை டெலிவரி செய்யுங்கள்",
+        llm=make_llm(
+            {
+                "intent": "reattempt",
+                "day_offset": 0,
+                "slot": "morning",
+                "language": "ta",
+            },
+            "28 Dec காலை டெலிவரி பதிவு செய்யலாமா?",
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert conversation.language == "ta"
+    assert turn.replies == ["28 Dec காலை டெலிவரி பதிவு செய்யலாமா?"]
+    assert turn.replies[0] != say("confirm_reattempt", "hi", day="28 Dec", slot="सुबह"), (
+        "not the Hindi wording"
+    )
+
+
+@pytest.mark.anyio
+async def test_the_reply_falls_back_when_the_model_claims_a_write_that_did_not_happen():
+    conversation = Conversation(id="C1", awb="AWB1")
+
+    turn = await respond(
+        conversation,
+        "kal subah",
+        llm=make_llm(
+            {"intent": "reattempt", "day_offset": 1, "slot": "morning", "language": "hinglish"},
+            "Booked! 29 Dec subah ho gaya.",
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert turn.write is None, "nothing was written"
+    assert "booked" not in turn.replies[0].lower()
+    assert turn.replies[0] == say("confirm_reattempt", "hinglish", day="29 Dec", slot="subah")
+
+
+@pytest.mark.anyio
+async def test_the_reply_falls_back_when_the_model_returns_json_or_nothing():
+    conversation = Conversation(id="C1", awb="AWB1")
+
+    for wording in ('{"intent": "reattempt"}', "   "):
+        turn = await respond(
+            conversation,
+            "kal subah",
+            llm=make_llm(
+                {"intent": "reattempt", "day_offset": 1, "slot": "morning"},
+                wording,
+            ),
+            context=CONTEXT,
+            today=TODAY,
+            now=0.0,
+        )
+        assert turn.replies[0] == say("confirm_reattempt", "en", day="29 Dec", slot="morning")
+
+
+@pytest.mark.anyio
+async def test_a_done_turn_may_claim_the_write():
+    turn = Turn(["template"], write=("reattempt", {"date": "2026-12-29", "slot": "morning"}))
+    assert usable("Booked for 29 Dec, morning.", turn) is True
+
+    pending = Turn(["template"], write=None)
+    assert usable("Booked for 29 Dec, morning.", pending) is False
+    assert usable("Sound good?", pending) is True
+    assert usable('{"a": 1}', pending) is False
+    assert usable("x" * 400, pending) is False
+
+
+@pytest.mark.anyio
+async def test_the_rephrase_prompt_forbids_impersonating_a_person():
+    turn = Turn(["I can book 29 Dec, morning. Shall I confirm?"])
+    calls: list = []
+    llm = make_llm({}, "Works for you?", calls)
+
+    await rephrase(turn, Conversation(id="C1", awb="AWB1"), llm=llm)
+
+    system = calls[0]["messages"][0]["content"].lower()
+    assert "never claim to be a person" in system
+    assert "no json" in system
+
+
+def test_a_script_claim_has_to_match_the_script():
+    from app.agent import settle_language
+
+    assert settle_language("ta", "2026-12-28 காலை டெலிவரி", "en") == "ta"
+    assert settle_language("hi", "कल सुबह ठीक है", "en") == "hi"
+
+    # Latin letters are not Tamil script or Devanagari, whatever the model called them
+    assert settle_language("ta", "kal shaam ya subah, pata nahi", "hinglish") == "tanglish"
+    assert settle_language("hi", "kal shaam ya subah", "hinglish") == "hinglish"
+
+    # no answer from the model keeps the language already in use
+    assert settle_language("", "ok", "tanglish") == "tanglish"
+
+
+@pytest.mark.anyio
+async def test_the_rephrase_prompt_forbids_promises_it_cannot_keep():
+    calls: list = []
+    llm = make_llm({}, "Seri, book pannava?", calls)
+    await rephrase(Turn(["fact"]), Conversation(id="C1", awb="AWB1", language="tanglish"), llm=llm)
+
+    system = calls[0]["messages"][0]["content"].lower()
+    assert "no future update" in system
+    assert "no callback" in system
+
+
+@pytest.mark.parametrize(
+    ("said", "text", "want"),
+    [
+        # the retest case: unsure about the slot, sure about the language
+        ("tanglish", "Kal shaam ya subah, pata nahi", "hinglish"),
+        ("en", "Kal shaam ya subah, pata nahi", "hinglish"),
+        # and the mirror image
+        ("hinglish", "Naalaiku saayankalam vaanga", "tanglish"),
+        ("en", "enaku vendam", "tanglish"),
+        # a message with no cue from either language keeps what the model said
+        ("tanglish", "ok", "tanglish"),
+        ("hinglish", "delivery tomorrow", "hinglish"),
+        # a genuine mix with no clear lean leaves the model's answer alone
+        ("tanglish", "kal naalaiku paakalam", "tanglish"),
+    ],
+)
+def test_the_words_beat_a_wrong_language_guess(said, text, want):
+    from app.agent import settle_language
+
+    assert settle_language(said, text, "en") == want
+
+
+@pytest.mark.anyio
+async def test_hearing_hinglish_words_answers_in_hinglish_not_tanglish():
+    conversation = Conversation(id="C1", awb="AWB1", language="tanglish")
+    calls: list = []
+
+    turn = await respond(
+        conversation,
+        "Kal shaam ya subah, pata nahi",
+        llm=make_llm(
+            {
+                "intent": "reattempt",
+                "language": "tanglish",
+                "day_offset": 1,
+                "slot": "evening",
+            },
+            "Kal shaam theek hai?",
+            calls,
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert conversation.language == "hinglish"
+    assert "Hinglish" in calls[-1]["messages"][0]["content"]
+    assert turn.replies == ["Kal shaam theek hai?"]
+
+
+def test_the_tamil_wording_says_rearrange_not_registration():
+    from app.replies import TEMPLATES
+
+    for key in ("confirm_reattempt", "done_reattempt"):
+        assert "மீண்டும் ஏற்பாடு" in TEMPLATES[key]["ta"]
+        assert "பதிவு" not in TEMPLATES[key]["ta"]
+    assert "புகார்" not in TEMPLATES["done_reattempt"]["ta"]
+
+
+@pytest.mark.anyio
+async def test_the_rephrase_prompt_gives_the_tamil_word_for_a_re_attempt():
+    calls: list = []
+    llm = make_llm({}, "சரி", calls)
+    await rephrase(Turn(["fact"]), Conversation(id="C1", awb="AWB1", language="ta"), llm=llm)
+
+    system = calls[0]["messages"][0]["content"]
+    assert "மீண்டும் ஏற்பாடு செய்ய" in system
+    assert "புகார்" in system, "named only to forbid it"

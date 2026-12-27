@@ -21,11 +21,13 @@ from .agent import (
     extraction_messages,
     parse_decision,
     route_decision,
+    settle_language,
 )
 from .brands import Brand, config_for
 from .llm import LlmClient
 from .safety import Codes, guard_outbound, is_stop
 from .tms import PincodeResult
+from .voice import rephrase
 
 # FR-8.1 a brand can refuse an action, but never a STOP: opting out is a legal
 # right, not a brand preference.
@@ -164,6 +166,9 @@ async def respond(
     messages = extraction_messages(context, conversation, text, today=today, brand=brand)
     result = await llm.complete(messages, json_mode=True)
     decision = parse_decision(result.text)
+    if decision.language:
+        # the customer's own words decide the language, not the shipment hint
+        conversation.language = settle_language(decision.language, text, conversation.language)
 
     if decision.intent == "address_query":
         # FR-6.1 the address never goes to the model, so the answer is composed
@@ -195,4 +200,6 @@ async def respond(
         now=now,
         pincode_result=pincode_result,
     )
-    return _apply_guard(replace(_enforce_brand(brand, turn), decision=decision))
+    turn = _apply_guard(replace(_enforce_brand(brand, turn), decision=decision))
+    # the server decided; now let the model say it in the customer's own words
+    return await rephrase(turn, conversation, llm=llm, brand=brand)
