@@ -80,6 +80,129 @@ STREET_WORDS = (
 
 PINCODE_RE = re.compile(r"\b(\d{5,6})\b")
 
+CITY_LABEL_RE = re.compile(r"^(?:city|town)\s*[:\-]?\s*(.+)$", re.IGNORECASE)
+CITY_NAMES = frozenset(
+    {
+        "bengaluru",
+        "bangalore",
+        "mumbai",
+        "delhi",
+        "new delhi",
+        "pune",
+        "chennai",
+        "kolkata",
+        "hyderabad",
+        "ahmedabad",
+        "jaipur",
+        "lucknow",
+        "kanpur",
+        "nagpur",
+        "indore",
+        "bhopal",
+        "patna",
+        "vadodara",
+        "ludhiana",
+        "agra",
+        "nashik",
+        "faridabad",
+        "meerut",
+        "rajkot",
+        "varanasi",
+        "aurangabad",
+        "amritsar",
+        "prayagraj",
+        "ranchi",
+        "coimbatore",
+        "jabalpur",
+        "gwalior",
+        "vijayawada",
+        "jodhpur",
+        "madurai",
+        "raipur",
+        "kota",
+        "guwahati",
+        "chandigarh",
+        "mysuru",
+        "mysore",
+        "tiruchirappalli",
+        "bareilly",
+        "aligarh",
+        "tiruppur",
+        "moradabad",
+        "jalandhar",
+        "bhubaneswar",
+        "salem",
+        "warangal",
+        "guntur",
+        "saharanpur",
+        "gorakhpur",
+        "bikaner",
+        "noida",
+        "jamshedpur",
+        "cuttack",
+        "kochi",
+        "bhavnagar",
+        "dehradun",
+        "durgapur",
+        "asansol",
+        "rourkela",
+        "kolhapur",
+        "ajmer",
+        "jamnagar",
+        "ujjain",
+        "siliguri",
+        "jhansi",
+        "jammu",
+        "mangaluru",
+        "mangalore",
+        "erode",
+        "belagavi",
+        "tirunelveli",
+        "gaya",
+        "thiruvananthapuram",
+        "udaipur",
+        "kakinada",
+        "kozhikode",
+        "kurnool",
+        "patiala",
+        "agartala",
+        "bhagalpur",
+        "muzaffarnagar",
+        "latur",
+        "dhule",
+        "rohtak",
+        "bhilwara",
+        "muzaffarpur",
+        "ahmednagar",
+        "mathura",
+        "kollam",
+        "kadapa",
+        "bilaspur",
+        "satara",
+        "shimoga",
+        "junagadh",
+        "thrissur",
+        "alwar",
+        "nizamabad",
+        "tumakuru",
+        "khammam",
+        "panipat",
+        "darbhanga",
+        "dewas",
+        "karnal",
+        "bathinda",
+        "eluru",
+        "purnia",
+        "satna",
+        "sonipat",
+        "gurugram",
+        "gurgaon",
+        "ghaziabad",
+        "navi mumbai",
+        "thane",
+    }
+)
+
 # "பின்கோடு 800" - a pincode the customer cut short. The label says it is the
 # pincode whatever the digit count, so the digits are read (and then refused
 # as invalid) instead of being left inside the street line.
@@ -255,6 +378,18 @@ def parse_address(text: str) -> dict[str, Any]:
         if landmark is not None:
             if landmark and "landmark" not in found:
                 found["landmark"] = landmark
+            continue
+
+        labelled = CITY_LABEL_RE.match(segment)
+        if labelled:
+            city = labelled.group(1).strip(" ,.-")
+            if city and "city" not in found:
+                found["city"] = city
+            continue
+
+        if segment.strip(" ,.").lower() in CITY_NAMES:
+            if "city" not in found:
+                found["city"] = segment.strip(" ,.")
             continue
 
         if _looks_like_preamble(segment) or _is_filler(segment):

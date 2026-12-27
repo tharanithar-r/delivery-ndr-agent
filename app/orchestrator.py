@@ -141,15 +141,28 @@ def redact_address(text: str, local: dict[str, Any]) -> str:
     return hidden
 
 
-def with_local_address(decision: Decision, local: dict[str, Any]) -> Decision:
-    """The address values come from the parser, not from the model."""
+def with_local_address(
+    decision: Decision,
+    local: dict[str, Any],
+    context: dict[str, Any] | None = None,
+    draft: dict[str, Any] | None = None,
+) -> Decision:
+    """The address values come from the parser, not from the model.
+
+    The city is the one the customer named; failing that the city already on
+    this address, then the shipment's own city from the TMS record. The
+    model's guess is never written - in production it echoed the NDR city
+    while the customer was naming a different one.
+    """
     if not local:
         return decision
+    city = local.get("city") or (draft or {}).get("city") or (context or {}).get("city") or ""
     return replace(
         decision,
         line1=local.get("line1") or decision.line1,
         landmark=local.get("landmark") or decision.landmark,
         pincode=local.get("pincode") or decision.pincode,
+        city=city,
     )
 
 
@@ -236,7 +249,7 @@ async def respond(
         # turns in flight would otherwise bill each other's tokens
         usage.append(result)
     decision = restore_decision(parse_decision(result.text), tokens)
-    decision = with_local_address(decision, local)
+    decision = with_local_address(decision, local, context, conversation.draft)
     if decision.language:
         # the customer's own words decide the language, not the shipment hint
         conversation.language = settle_language(decision.language, text, conversation.language)
@@ -294,6 +307,11 @@ async def respond(
         turn = replace(turn, refusal=Codes.CONFIRMATION_MISMATCH)
 
     # the server decided; now let the model say it in the customer's own words
+    if turn.write is not None and turn.write[0] == "opt_out":
+        # FR-6.4 the last thing they hear is one sentence, in their language,
+        # with no question attached - the template says exactly that
+        return _apply_guard(turn)
+
     secret = proposal_values(conversation)
     turn = await rephrase(turn, conversation, llm=llm, brand=brand, hidden=secret, usage=usage)
     # FR-6.7 ... and the guard runs again on what it wrote

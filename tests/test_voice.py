@@ -334,3 +334,100 @@ async def test_a_tanglish_reply_that_uses_tamil_script_falls_back_to_romans():
 
     assert turn.replies == [say("confirm_reattempt", "tanglish", day="29 Dec", slot="saayankalam")]
     assert not any("\u0b80" <= ch <= "\u0bff" for ch in turn.replies[0])
+
+
+# --- the production run: a wrong city, a Tanglish claim, an opt-out question --
+
+
+@pytest.mark.anyio
+async def test_an_explicit_city_is_kept_and_the_shipment_city_is_not_written():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1")
+    context = {**CONTEXT, "city": "Hyderabad"}
+
+    # the customer names a city the shipment record does not have
+    await respond(
+        conversation,
+        "12 Test Road, near Test Park, Bengaluru, pincode 56000",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=context,
+        today=TODAY,
+        now=0.0,
+    )
+    assert conversation.draft["city"] == "Bengaluru"
+    assert conversation.draft["line1"] == "12 Test Road", "the city is not part of the street"
+
+    # a corrected pincode later keeps it
+    await respond(
+        conversation,
+        "sorry, 560038",
+        llm=make_llm({"intent": "address_update", "language": "en"}, "ok", calls),
+        context=context,
+        today=TODAY,
+        now=1.0,
+    )
+
+    assert conversation.proposal is not None
+    payload = conversation.proposal.payload
+    assert payload["city"] == "Bengaluru", (
+        "the model echoed the NDR city; the customer said otherwise"
+    )
+    assert payload["pincode"] == "560038"
+
+
+@pytest.mark.anyio
+async def test_a_labelled_city_is_read_and_kept_out_of_the_street():
+    from app.address import parse_address
+
+    parsed = parse_address("12 Test Road, near Test Park, city Bengaluru, pincode 560038")
+
+    assert parsed["city"] == "Bengaluru"
+    assert parsed["line1"] == "12 Test Road"
+    assert parse_address("Delhi Road, near Metro, pincode 110001")["line1"] == "Delhi Road"
+
+
+@pytest.mark.anyio
+async def test_a_tanglish_sentence_claiming_a_booking_is_rejected_before_the_write():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1", language="tanglish")
+
+    turn = await respond(
+        conversation,
+        "naalaiku kaalai venum",
+        llm=make_llm(
+            {"intent": "reattempt", "day_offset": 1, "slot": "morning", "language": "tanglish"},
+            "Naalaiku kaalai book pannirukkom!",
+            calls,
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert turn.write is None, "nothing was written yet"
+    assert "pannirukkom" not in turn.replies[0].lower()
+    assert turn.replies[0] == say("confirm_reattempt", "tanglish", day="29 Dec", slot="kaalaila")
+
+
+@pytest.mark.anyio
+async def test_the_opt_out_confirmation_is_the_template_with_no_question():
+    calls: list = []
+    conversation = Conversation(id="C1", awb="AWB1", language="hinglish")
+
+    # a phrasing the deterministic matcher does not catch, so the model decides
+    turn = await respond(
+        conversation,
+        "Mujhe message mat karo",
+        llm=make_llm(
+            {"intent": "opt_out", "language": "hinglish"},
+            "Theek hai. Koi aur sawal ho toh bataiye?",
+            calls,
+        ),
+        context=CONTEXT,
+        today=TODAY,
+        now=0.0,
+    )
+
+    assert turn.replies == [say("opt_out_done", "hinglish")]
+    assert "?" not in turn.replies[0], "the last message does not invite another exchange"
+    assert len(calls) == 1, "no rephrasing call on an opt-out"

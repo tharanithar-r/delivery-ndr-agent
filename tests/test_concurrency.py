@@ -535,6 +535,7 @@ async def test_the_three_turn_pincode_correction_ends_in_a_proposal():
     assert payload == {
         "line1": "House 14, 2nd Cross, Kamaraj Nagar",
         "landmark": "Hanuman temple",
-        "city": "",
+        # no city in the message, so the shipment's own city, never the model's guess
+        "city": "Mumbai",
         "pincode": "226010",
     }

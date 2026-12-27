@@ -40,7 +40,14 @@ SUCCESS_WORDS = (
     "ho gaya",
     "panniyachu",
     "pannitten",
+    "pannirukkom",
+    "pannirukken",
+    "panniduchu",
     "aayiduchu",
+    "aagirukku",
+    "confirm aagirukku",
+    "book aagirukku",
+    "book aayiduchu",
     "book ho",
     "बुक हो",
     "पक्का हो",
@@ -69,7 +76,8 @@ def _system(language: str, brand: object | None) -> str:
         + "The FACTS below are what our system actually did. Do not contradict them and "
         "do not change any date, slot, pincode or address.\n"
         "Say only what the FACTS say. Do not promise anything else - no future update, "
-        "no callback, no time window, no guarantee.\n"
+        "no callback, no time window, no guarantee. Do not invent details either: no "
+        "product or item, no phone or door status, no courier remark, no times.\n"
         "Keep it short and warm: at most two sentences, at most one question.\n"
         "Never promise a refund, a discount or free delivery.\n"
         "You are an automated assistant - never claim to be a person.\n"
